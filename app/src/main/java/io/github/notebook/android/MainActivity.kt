@@ -54,7 +54,11 @@ import io.github.notebook.android.data.TodoStepEntity
 import io.github.notebook.android.data.FolderEntity
 import io.github.notebook.android.data.TagEntity
 import io.github.notebook.android.data.AssetEntity
-import io.github.notebook.android.audio.AudioRecorder
+import io.github.notebook.android.voice.TranscriptCommitEvent
+import io.github.notebook.android.voice.VoiceAudioFormatters
+import io.github.notebook.android.voice.VoiceRecorder
+import io.github.notebook.android.voice.VoiceRecordingOverlay
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -105,19 +109,40 @@ class MainActivity : ComponentActivity() {
     private val notificationTarget=mutableStateOf<String?>(null)
     private val incomingShare=mutableStateOf<IncomingShare?>(null)
     private val ttsOpenTarget=mutableStateOf<String?>(null)
+    private val voiceOpenTarget=mutableStateOf<String?>(null)
+    private val activeNoteTracker=mutableStateOf<String?>(null)
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         Reminders.createChannel(this)
         io.github.notebook.android.ui.Appearance.load(this)
         repository = (application as NotebookApp).repository
         notificationTarget.value=noteIdFromIntent(intent)
+        if(intent?.getBooleanExtra(VoiceRecorder.EXTRA_EXPAND_VOICE_OVERLAY,false)==true)VoiceRecorder.setExpanded(true)
         if(state==null)incomingShare.value=incomingShareFromIntent(intent)
         setContent { NotebookTheme { Box(Modifier.fillMaxSize()){
-            NotebookScreen(repository,notificationTarget.value,{notificationTarget.value=null},incomingShare.value,{incomingShare.value=null},ttsOpenTarget.value){ttsOpenTarget.value=null}
+            NotebookScreen(
+                repo=repository,
+                notificationNoteId=notificationTarget.value,
+                onNotificationConsumed={notificationTarget.value=null},
+                incoming=incomingShare.value,
+                onIncomingHandled={incomingShare.value=null},
+                ttsOpenNoteId=ttsOpenTarget.value,
+                onTtsOpenHandled={ttsOpenTarget.value=null},
+                voiceOpenNoteId=voiceOpenTarget.value,
+                onVoiceOpenHandled={voiceOpenTarget.value=null},
+                onActiveNoteChanged={activeNoteTracker.value=it},
+            )
             TtsMiniPlayer(onOpenNote={ttsOpenTarget.value=it},onSpeedChosen={repository.saveTtsSettings(repository.ttsSettings().copy(speed=it))})
+            VoiceRecordingOverlay(currentOpenNoteId=activeNoteTracker.value,onOpenNote={voiceOpenTarget.value=it})
         } } }
     }
-    override fun onNewIntent(intent:Intent){super.onNewIntent(intent);setIntent(intent);notificationTarget.value=noteIdFromIntent(intent);incomingShareFromIntent(intent)?.let{incomingShare.value=it}}
+    override fun onNewIntent(intent:Intent){
+        super.onNewIntent(intent)
+        setIntent(intent)
+        notificationTarget.value=noteIdFromIntent(intent)
+        if(intent.getBooleanExtra(VoiceRecorder.EXTRA_EXPAND_VOICE_OVERLAY,false))VoiceRecorder.setExpanded(true)
+        incomingShareFromIntent(intent)?.let{incomingShare.value=it}
+    }
     override fun onStart(){super.onStart();repository.requestForegroundSync()}
     override fun onStop(){repository.onAppBackgrounded();super.onStop()}
 }
@@ -176,7 +201,7 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun NotebookScreen(repo:SyncRepository,notificationNoteId:String?=null,onNotificationConsumed:()->Unit={},incoming:IncomingShare?=null,onIncomingHandled:()->Unit={},ttsOpenNoteId:String?=null,onTtsOpenHandled:()->Unit={}) {
+@Composable private fun NotebookScreen(repo:SyncRepository,notificationNoteId:String?=null,onNotificationConsumed:()->Unit={},incoming:IncomingShare?=null,onIncomingHandled:()->Unit={},ttsOpenNoteId:String?=null,onTtsOpenHandled:()->Unit={},voiceOpenNoteId:String?=null,onVoiceOpenHandled:()->Unit={},onActiveNoteChanged:(String?)->Unit={}) {
     val loadedNotes: List<NoteSummary>? by repo.notes.collectAsState(initial = null)
     val all = loadedNotes
     if (all == null) {
@@ -207,7 +232,7 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
     val homeHolder=androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     var activeDocumentId by rememberSaveable{mutableStateOf<String?>(null)}
     LaunchedEffect(Unit){if(activeDocumentId!=null&&editing==null){repo.flushAll();val restored=repo.loadNote(activeDocumentId!!);if(restored!=null&&!repo.isEncrypted(restored))editing=restored else{activeDocumentId=null;folderId=null;startInEditMode=false}}}
-    LaunchedEffect(editing?.id){editing?.let{activeDocumentId=it.id;NoteNavigationHistory(context).visited(it.id)}}
+    LaunchedEffect(editing?.id){onActiveNoteChanged(editing?.id);editing?.let{activeDocumentId=it.id;NoteNavigationHistory(context).visited(it.id)}}
     var encryptedUnlocked by remember{mutableStateOf(false)}
     var cardOrigin by remember{mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)}
     var predictiveProgress by remember{mutableFloatStateOf(0f)}
@@ -247,6 +272,7 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
         pendingPrivateNoteId=null
         pendingPrivateStartInEditMode=false
         deviceCredentialInProgress=false
+        VoiceRecorder.state.value.noteId?.let{recId->if(all.firstOrNull{it.id==recId}?.let(repo::isEncrypted)==true)VoiceRecorder.setExpanded(false)}
         if(editing?.let(repo::isEncrypted)==true){editing=null;activeDocumentId=null;startInEditMode=false}
         if(folders.firstOrNull{it.id==folderId}?.type=="encryptedFolder"){folderId=null;tagId=null;destination=Destination.All}
     }
@@ -312,6 +338,11 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
         showAi=false;showSettings=false;syncNowRequest=false;manage=null
         if(editing?.id!=id)openNote(id)
         onTtsOpenHandled()
+    }}
+    LaunchedEffect(voiceOpenNoteId){voiceOpenNoteId?.let{id->
+        showAi=false;showSettings=false;syncNowRequest=false;manage=null
+        if(editing?.id!=id)openNote(id)
+        onVoiceOpenHandled()
     }}
     LaunchedEffect(notificationNoteId,all){notificationNoteId?.let{id->
         all.firstOrNull{it.id==id}?.let{target->
@@ -430,6 +461,27 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
             if(tags.size>6)Text(if(showAllTags)"收起标签" else "查看全部标签（${tags.size}）",Modifier.fillMaxWidth().clickable{showAllTags=!showAllTags}.padding(start=28.dp,top=6.dp,bottom=8.dp),style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.primary)
             Spacer(Modifier.height(20.dp));HorizontalDivider();DrawerRow("AI 助手",Icons.Default.AutoAwesome,false){aiNoteId=null;showAi=true;scope.launch{drawer.close()}};DrawerRow("设置",Icons.Default.Settings,false){showSettings=true;scope.launch{drawer.close()}};Spacer(Modifier.height(12.dp))
     }
+    fun createAndStartVoiceNote(){
+        val folder=folders.firstOrNull{it.id==folderId}?.takeIf{it.type!="todoList"}
+        val defaultTitle="语音速记 "+java.text.SimpleDateFormat("M月d日 HH:mm",Locale.CHINA).format(Date())
+        val draft=NoteEntity(UUID.randomUUID().toString(),title=defaultTitle,itemType="note",folderId=folder?.id,folderName=folder?.name?:"未分类",tagIds=tagId.orEmpty(),viewMode="text")
+        if(folder?.type=="encryptedFolder")repo.markEncrypted(draft.id,folder.id)
+        cardOrigin=null;startInEditMode=true;editing=draft
+        scope.launch{
+            runCatching{repo.save(draft)}
+            val tagNames=tags.filter{it.id in draft.tagIds.split(',')}.map{it.name}
+            val recentTitles=all.filter{it.deletedAt==null&&!repo.isEncrypted(it)}.take(15).map{it.title}
+            val hotwords=VoiceAudioFormatters.extractHotwords(draft.title,draft.folderName,tagNames,recentTitles)
+            VoiceRecorder.start(context,draft,hotwords=hotwords,startExpanded=false)
+        }
+    }
+    val homeVoicePermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){granted->
+        if(granted)createAndStartVoiceNote() else status="未获得麦克风权限，无法开始语音速记"
+    }
+    fun launchHomeVoiceNote(){
+        val hasPerm=ContextCompat.checkSelfPermission(context,Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED||VoiceRecorder.testPcmSourceOverride!=null
+        if(hasPerm)createAndStartVoiceNote() else homeVoicePermission.launch(Manifest.permission.RECORD_AUDIO)
+    }
     val mainContent:@Composable ()->Unit={
         homeHolder.SaveableStateProvider("home"){ReferenceHome(
             notes=visible,all=all,folders=folders,tags=tags,repo=repo,destination=destination,folderId=folderId,tagId=tagId,
@@ -440,7 +492,7 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
                 if(folder?.type=="encryptedFolder")repo.markEncrypted(draft.id,folder.id)
                 repo.markUnsaved(draft.id);cardOrigin=null;startInEditMode=true;editing=draft
             },onSelect={d,f,t->select(d,f,t)},onNavigation={scope.launch{drawer.open()}},onSettings={showSettings=true},onSync={syncNowRequest=true;showSettings=true},
-            onImport={textImporter.launch(io.github.notebook.android.data.TextImport.MIME_TYPES)},onAiAssistant={aiNoteId=null;showAi=true},onStatus={status=it},onCardBounds={cardOrigin=it},
+            onImport={textImporter.launch(io.github.notebook.android.data.TextImport.MIME_TYPES)},onVoiceNote={launchHomeVoiceNote()},onAiAssistant={aiNoteId=null;showAi=true},onStatus={status=it},onCardBounds={cardOrigin=it},
             encryptedUnlocked=encryptedUnlocked,onCreateChild={id->cardOrigin=null;scope.launch{repo.loadNote(id)?.let{createChild(it)}}},onHierarchyOpen={cardOrigin=null;openNote(it)},
             tabletEditor=if(isTablet){{editing?.let{note->key(note.id){EditorPane(note,repo,surfaceFor(note.id),initiallyEditing=startInEditMode,encryptedUnlocked=encryptedUnlocked,onOpenNote={openNote(it)},onNewChild={createChild(it)},onEditModeChanged={startInEditMode=it},onDone={closeDocument()})}}?:EmptyNotes("选择一篇笔记","在左侧打开笔记开始阅读")}}else null
         )}
@@ -525,7 +577,9 @@ internal fun flattenNoteTree(notes:List<NoteSummary>,expanded:Map<String,Boolean
     val linkTitles=remember(hierarchyNotes){hierarchyNotes.associate{it.id to it.title}}
     val saveError by repo.saveError.collectAsState()
     val saveStates by repo.noteSaveStates.collectAsState();val saveState=saveStates[n.id]
-    val context=LocalContext.current;val lifecycleOwner=LocalLifecycleOwner.current;val audioRecorder=remember{AudioRecorder(context)};var recording by remember{mutableStateOf(false)};var recordingFile by remember{mutableStateOf<java.io.File?>(null)}
+    val context=LocalContext.current;val lifecycleOwner=LocalLifecycleOwner.current
+    val voiceState by VoiceRecorder.state.collectAsState()
+    val recording=voiceState.isActive&&voiceState.noteId==n.id
     val editorFocus=androidx.compose.ui.platform.LocalFocusManager.current
     val folders by repo.folders.collectAsState(initial=emptyList());val tags by repo.tags.collectAsState(initial=emptyList());var folderMenu by remember{mutableStateOf(false)};var parentMenu by remember{mutableStateOf(false)}
     val steps by repo.steps(n.id).collectAsState(initial=emptyList())
@@ -545,9 +599,29 @@ internal fun flattenNoteTree(notes:List<NoteSummary>,expanded:Map<String,Boolean
             }
         }.onFailure{editorMessage="添加附件失败：${it.localizedMessage}"}
     }}}
+    fun startVoiceForNote(){
+        scope.launch{
+            runCatching{
+                repo.flushDraft(latestDraft.value).join()
+                check(repo.noteSaveStates.value[n.id]!=NoteSaveState.Failed){"请先保存笔记"}
+                val tagNames=tags.filter{it.id in n.tagIds.split(',')}.map{it.name}
+                val recentTitles=allNotes.filter{it.deletedAt==null&&!repo.isEncrypted(it)}.take(15).map{it.title}
+                val folderLabel=folders.firstOrNull{it.id==n.folderId}?.name?:n.folderName
+                val hotwords=VoiceAudioFormatters.extractHotwords(n.title,folderLabel,tagNames,recentTitles)
+                VoiceRecorder.start(context,latestDraft.value,hotwords=hotwords,startExpanded=false)
+            }.onFailure{editorMessage="无法开始录音：${it.localizedMessage}"}
+        }
+    }
     val microphonePermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){granted->
-        if(granted)scope.launch{runCatching{repo.flushDraft(latestDraft.value).join();check(repo.noteSaveStates.value[n.id]!=NoteSaveState.Failed){"请先保存笔记"};repo.recordingFile(n.id).also{recordingFile=it;audioRecorder.start(it);recording=true}}.onFailure{editorMessage="无法开始录音：${it.localizedMessage}"}}
+        if(granted)startVoiceForNote()
         else editorMessage="未获得麦克风权限，录音未开始"
+    }
+    fun toggleVoiceRecording(){
+        if(recording)VoiceRecorder.stop()
+        else{
+            val hasPerm=ContextCompat.checkSelfPermission(context,Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED||VoiceRecorder.testPcmSourceOverride!=null
+            if(hasPerm)startVoiceForNote() else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
     fun notificationsGranted()=android.os.Build.VERSION.SDK_INT<33||context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED
     var notificationsAllowed by remember{mutableStateOf(notificationsGranted())}
@@ -566,25 +640,34 @@ internal fun flattenNoteTree(notes:List<NoteSummary>,expanded:Map<String,Boolean
         bodyValue=next
         if(next.text!=n.body)updateNote(n.copy(body=next.text))
     }
-    fun changeTitle(next:String){if(next!=n.title){undoHistory.record(EditorSnapshot(n.title,bodyValue),true,field="title");historyTick++;updateNote(n.copy(title=next))}}
+    fun changeTitle(next:String){if(next!=n.title){undoHistory.record(EditorSnapshot(n.title,bodyValue),true,field="title");historyTick++;VoiceRecorder.updateNoteTitleIfRecording(n.id,next);updateNote(n.copy(title=next))}}
     fun restoreEditor(snapshot:EditorSnapshot?){snapshot?.let{bodyValue=it.value;updateNote(n.copy(title=it.title,body=it.value.text));historyTick++}}
-    fun stopRecording():kotlinx.coroutines.Job?{
-        if(!recording)return null
-        val ok=audioRecorder.stop();recording=false
-        return if(ok)recordingFile?.let{repo.commitRecordedAudioAsync(n.id,it)}else{recordingFile?.delete();editorMessage="录音时间太短，未生成附件";null}
+    val liveVoiceToken=remember(n.id){Any()}
+    val handleLiveVoiceSegment by rememberUpdatedState<(TranscriptCommitEvent)->Unit>{ev->
+        val cur=bodyValue.text
+        val nextText=VoiceAudioFormatters.appendSegmentToNoteBody(cur,ev.text,ev.startMs,ev.includeTimestamps,ev.startNewParagraph)
+        if(nextText!=cur){
+            val cursorAtEnd=bodyValue.selection.max>=cur.length
+            val nextSel=if(cursorAtEnd)TextRange(nextText.length)else TextRange(bodyValue.selection.start.coerceIn(0,nextText.length),bodyValue.selection.end.coerceIn(0,nextText.length))
+            changeBody(TextFieldValue(nextText,nextSel),typing=false)
+        }
+    }
+    DisposableEffect(n.id){
+        VoiceRecorder.registerLiveEditor(liveVoiceToken,n.id){handleLiveVoiceSegment(it)}
+        onDispose{VoiceRecorder.unregisterLiveEditor(liveVoiceToken)}
     }
     val editorKeyboard=androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     fun finishEditing(){scope.launch{
-        stopRecording()?.join();withContext(Dispatchers.Main.immediate){editorKeyboard?.hide()}
-        if(n.title.isBlank()&&n.body.isBlank()&&attachments.isEmpty()&&steps.isEmpty()&&!repo.hasStoredNote(n.id)){repo.discardUnsavedMarker(n.id);onDone(n);return@launch}
+        withContext(Dispatchers.Main.immediate){editorKeyboard?.hide()}
+        val activelyRecording=VoiceRecorder.state.value.let{it.isActive&&it.noteId==n.id}
+        if(!activelyRecording&&n.title.isBlank()&&n.body.isBlank()&&attachments.isEmpty()&&steps.isEmpty()&&!repo.hasStoredNote(n.id)){repo.discardUnsavedMarker(n.id);onDone(n);return@launch}
         repo.flushDraft(latestDraft.value).join();if(repo.noteSaveStates.value[n.id]!=NoteSaveState.Failed)editMode=false
     }}
-    DisposableEffect(audioRecorder){onDispose{stopRecording();audioRecorder.release()}}
     DisposableEffect(lifecycleOwner,original.id,original.version){
         val observer=LifecycleEventObserver{_,event->
             val latest=latestDraft.value
             if(event==Lifecycle.Event.ON_RESUME)notificationsAllowed=notificationsGranted()
-            if(event==Lifecycle.Event.ON_STOP){stopRecording();if(editableKey(latest)!=initialEditableKey)repo.flushDraft(latest)}
+            if(event==Lifecycle.Event.ON_STOP){if(editableKey(latest)!=initialEditableKey)repo.flushDraft(latest)}
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose{
@@ -599,7 +682,6 @@ internal fun flattenNoteTree(notes:List<NoteSummary>,expanded:Map<String,Boolean
         if(leaving)return
         leaving=true
         scope.launch{
-            stopRecording()?.join()
             val latest=latestDraft.value
             if(latest.itemType=="todo"&&latest.title.isBlank()&&latest.body.isBlank()&&steps.isEmpty()&&attachments.isEmpty()&&!repo.hasStoredNote(latest.id)){repo.discardUnsavedMarker(latest.id);onDone(latest);return@launch}
             repo.flushDraft(latest).join()
@@ -634,7 +716,7 @@ internal fun flattenNoteTree(notes:List<NoteSummary>,expanded:Map<String,Boolean
                 Spacer(Modifier.weight(1f))
                 // Saving is continuous and local; only a failure needs attention.
                 if(saveState==NoteSaveState.Failed)SaveStatusAction(saveState,showSavedCheck){repo.flushDraft(latestDraft.value)}
-                TextButton({stopRecording();finishEditing()},Modifier.testTag("preview-mode").semantics{contentDescription="完成"},shape=androidx.compose.foundation.shape.CircleShape,colors=ButtonDefaults.textButtonColors(containerColor=MaterialTheme.colorScheme.surface,contentColor=MaterialTheme.colorScheme.onSurface)){Text("完成")}
+                TextButton({finishEditing()},Modifier.testTag("preview-mode").semantics{contentDescription="完成"},shape=androidx.compose.foundation.shape.CircleShape,colors=ButtonDefaults.textButtonColors(containerColor=MaterialTheme.colorScheme.surface,contentColor=MaterialTheme.colorScheme.onSurface)){Text("完成")}
             }else{
                 if(n.deletedAt!=null)Text("最近删除",Modifier.weight(1f).padding(start=8.dp),fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)else Spacer(Modifier.weight(1f))
                 // Editing sits with the other tools instead of a large bar over the text.
@@ -643,6 +725,7 @@ internal fun flattenNoteTree(notes:List<NoteSummary>,expanded:Map<String,Boolean
                 RoundTool(Icons.Default.IosShare,"分享与导出",{exportSheet=true})
                 Box{RoundTool(Icons.Default.MoreVert,"笔记更多",{moreMenu=true});DropdownMenu(moreMenu,{moreMenu=false}){
                     if(n.itemType!="todo"){
+                        if(n.deletedAt==null)DropdownMenuItem({Text(if(recording)"停止语音录制" else "边录边转文字")},{moreMenu=false;toggleVoiceRecording()},leadingIcon={Icon(if(recording)Icons.Default.Stop else Icons.Default.Mic,null)})
                         DropdownMenuItem({Text("朗读全文")},{moreMenu=false;readerAction="speak"},leadingIcon={Icon(Icons.Default.RecordVoiceOver,null)})
                         DropdownMenuItem({Text("文档内查找")},{moreMenu=false;readerAction="find"})
                         DropdownMenuItem({Text("反向链接")},{moreMenu=false;readerAction="backlinks"},leadingIcon={Icon(Icons.Default.Link,null)})
@@ -676,14 +759,13 @@ internal fun flattenNoteTree(notes:List<NoteSummary>,expanded:Map<String,Boolean
                 run {TextButton({scope.launch{runCatching{repo.restore(n.id);repo.loadNote(n.id)?.let{latestDraft.value=it;n=it}}.onFailure{editorMessage=it.localizedMessage}}}){Text("恢复")};TextButton({permanentConfirm=true}){Text("彻底删除",color=MaterialTheme.colorScheme.error)}}
             }
         }else Box(Modifier.weight(1f)){
-            ReferenceEditorBody(n.title,::changeTitle,bodyValue,{changeBody(it,true)},{referencePicker=true},{picker.launch("image/*")},{picker.launch("*/*")},{if(recording)stopRecording()else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)},recording,surface=surface,onTable={from,to->surface.tableStart.intValue=from;surface.tableEnd.intValue=to},onCommand={changeBody(it,false)},assets=attachments,timestamp=java.text.SimpleDateFormat("yyyy/M/d HH:mm",Locale.CHINA).format(Date(n.createdAt)),afterTitle={if(!repo.isEncrypted(n))ReferenceMetaChip(if(n.tagIds.isBlank())"添加标签" else "标签",Icons.Default.Add){tagsSheet=true}},titles=linkTitles,onCaret={at->bodyValue=bodyValue.copy(selection=TextRange(at.coerceIn(0,bodyValue.text.length)),composition=null)}){
+            ReferenceEditorBody(n.title,::changeTitle,bodyValue,{changeBody(it,true)},{referencePicker=true},{picker.launch("image/*")},{picker.launch("*/*")},{toggleVoiceRecording()},recording,surface=surface,onTable={from,to->surface.tableStart.intValue=from;surface.tableEnd.intValue=to},onCommand={changeBody(it,false)},assets=attachments,timestamp=java.text.SimpleDateFormat("yyyy/M/d HH:mm",Locale.CHINA).format(Date(n.createdAt)),afterTitle={if(!repo.isEncrypted(n))ReferenceMetaChip(if(n.tagIds.isBlank())"添加标签" else "标签",Icons.Default.Add){tagsSheet=true}},titles=linkTitles,onCaret={at->bodyValue=bodyValue.copy(selection=TextRange(at.coerceIn(0,bodyValue.text.length)),composition=null)}){
                 attachments.filter{it.id !in NotebookAssetSyntax.images(n.body).map{image->image.assetId}}.forEach{AttachmentView(it)}
                 FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)){
                     ReferenceMetaChip(folders.firstOrNull{it.id==n.folderId}?.name?:n.folderName,Icons.Default.Folder){folderMenu=true}
 
                     // New reminders belong to todos; a note keeps showing one it already has so it can be changed or cleared.
                     n.reminderAt?.let{at->ReferenceMetaChip("提醒 "+scheduleLabel(at,System.currentTimeMillis(),allDay=false),Icons.Default.NotificationsNone){reminderDialog=true}}
-                    if(recording)AssistChip({stopRecording()},{Text("正在录音 · 点击停止")},leadingIcon={Icon(Icons.Default.Mic,null,tint=MaterialTheme.colorScheme.error)})
                 }
 
             }
@@ -707,7 +789,7 @@ internal fun flattenNoteTree(notes:List<NoteSummary>,expanded:Map<String,Boolean
     if(tagsSheet)NoteTagsSheet(tags,n.tagIds,{tagsSheet=false},{updateNote(n.copy(tagIds=it))}){name->scope.launch{val id=UUID.randomUUID().toString();repo.saveTag(name,id=id);updateNote(n.copy(tagIds=(n.tagIds.split(',').filter(String::isNotBlank)+id).joinToString(",")))}}
     if(exportSheet)ExportSheet(n,{exportSheet=false}){repo.flushDraft(latestDraft.value).join();check(repo.noteSaveStates.value[n.id]!=NoteSaveState.Failed){"请先重试保存笔记"}}
     if(editorOutline)ModalBottomSheet(onDismissRequest={editorOutline=false}){SheetTitle("目录",{editorOutline=false});val headings=editorDocument?.headings.orEmpty();if(headings.isEmpty())Text("添加标题后，这里会出现目录",Modifier.padding(24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)else{val active=activeHeadingIndex(headings,bodyValue.selection.start);val listState=rememberLazyListState(maxOf(0,active-2));LazyColumn(Modifier.heightIn(max=440.dp),listState){itemsIndexed(headings,key={_,h->h.blockId}){index,heading->OutlineRow(heading.title,heading.level,index==active,1){bodyValue=bodyValue.copy(selection=TextRange(heading.sourceOffsetUtf16));editorOutline=false}}}};Spacer(Modifier.height(24.dp))}
-    if(permanentConfirm)AlertDialog(onDismissRequest={permanentConfirm=false},title={Text("彻底删除笔记？")},text={Text("此操作无法恢复。")},confirmButton={Button({permanentConfirm=false;scope.launch{runCatching{repo.deletePermanently(n.id)}.onSuccess{onDone(n)}.onFailure{editorMessage="彻底删除失败：${it.localizedMessage?:"请重试"}"}}},colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)){Text("彻底删除")}},dismissButton={TextButton({permanentConfirm=false}){Text("取消")}})
+    if(permanentConfirm)AlertDialog(onDismissRequest={permanentConfirm=false},title={Text("彻底删除笔记？")},text={Text("此操作无法恢复。")},confirmButton={Button({permanentConfirm=false;if(recording)VoiceRecorder.cancelAndDiscard();scope.launch{runCatching{repo.deletePermanently(n.id)}.onSuccess{onDone(n)}.onFailure{editorMessage="彻底删除失败：${it.localizedMessage?:"请重试"}"}}},colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)){Text("彻底删除")}},dismissButton={TextButton({permanentConfirm=false}){Text("取消")}})
     if(referencePicker)ReferencePickerDialog(
         notes=visibleReferenceNotes(allNotes,n.id,encryptedUnlocked,repo::isEncrypted),
         onDismiss={referencePicker=false},
@@ -736,7 +818,7 @@ internal fun flattenNoteTree(notes:List<NoteSummary>,expanded:Map<String,Boolean
         }
     )
     if(reminderDialog)ScheduleDialog("提醒",n.reminderAt,System.currentTimeMillis()+3_600_000,allowAllDay=false,repeat=n.recurrence,onDismiss={reminderDialog=false}){at,rule->updateNote(n.copy(reminderAt=at,recurrence=rule?:"none"));if(!notificationsAllowed)requestNotifications();reminderDialog=false}
-    if(deleteDialog){val itemLabel=if(n.itemType=="todo")"计划" else "笔记";val hasChildren=allNotes.any{it.parentPageId==n.id};AlertDialog(onDismissRequest={deleteDialog=false},icon={Icon(Icons.Default.Delete,null,tint=MaterialTheme.colorScheme.error)},title={Text("删除$itemLabel？")},text={Text(if(hasChildren)"此页面及全部子页面会一起移入回收站，可以稍后恢复。" else "删除后会移入回收站，可以稍后恢复。")},confirmButton={Button({deleteDialog=false;scope.launch{repo.flushDraft(n).join();repo.moveToTrash(n.id);onDone(n.copy(deletedAt=System.currentTimeMillis()))}},colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)){Text("删除")}},dismissButton={TextButton({deleteDialog=false}){Text("取消")}})}
+    if(deleteDialog){val itemLabel=if(n.itemType=="todo")"计划" else "笔记";val hasChildren=allNotes.any{it.parentPageId==n.id};AlertDialog(onDismissRequest={deleteDialog=false},icon={Icon(Icons.Default.Delete,null,tint=MaterialTheme.colorScheme.error)},title={Text("删除$itemLabel？")},text={Text(if(hasChildren)"此页面及全部子页面会一起移入回收站，可以稍后恢复。" else "删除后会移入回收站，可以稍后恢复。")},confirmButton={Button({deleteDialog=false;if(recording)VoiceRecorder.cancelAndDiscard();scope.launch{repo.flushDraft(n).join();repo.moveToTrash(n.id);onDone(n.copy(deletedAt=System.currentTimeMillis()))}},colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)){Text("删除")}},dismissButton={TextButton({deleteDialog=false}){Text("取消")}})}
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

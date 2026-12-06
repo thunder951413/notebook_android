@@ -748,7 +748,35 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
         runCatching{addRecordedAudio(noteId,file)}.onFailure{_saveError.value="保存录音失败，录音文件仍保留：${it.localizedMessage}"}
     }
     fun recordingFile(noteId:String)=java.io.File(appContext.filesDir,"recordings/$noteId/${System.currentTimeMillis()}.m4a")
-    suspend fun addRecordedAudio(noteId:String,file:java.io.File):AssetEntity=withContext(Dispatchers.IO){require(file.isFile&&file.length()>0){"录音文件为空"};val id=UUID.randomUUID().toString();val relative="$noteId/$id-${file.name}";val target=java.io.File(appContext.filesDir,"attachments/$relative");target.parentFile?.mkdirs();file.copyTo(target,true);file.delete();AssetEntity(id,noteId,"audio",target.name,"audio/mp4",relative,target.absolutePath,target.inputStream().use(::sha),target.length(),true).also{dao.putAssets(listOf(it));if(syncBackend()!=SyncBackend.SSH)apiSync.queueAsset(syncWorkspaceId(),it);loadEditable(noteId)?.let{n->save(n)};requestSyncIfConfigured()}}
+    suspend fun addRecordedAudio(noteId:String,file:java.io.File):AssetEntity=withContext(Dispatchers.IO){
+        require(file.isFile&&file.length()>0){"录音文件为空"}
+        pendingDrafts[noteId]?.let{flushDraft(it).join()}
+        val id=UUID.randomUUID().toString();val relative="$noteId/$id-${file.name}";val target=java.io.File(appContext.filesDir,"attachments/$relative");target.parentFile?.mkdirs();file.copyTo(target,true);file.delete()
+        AssetEntity(id,noteId,"audio",target.name,"audio/mp4",relative,target.absolutePath,target.inputStream().use(::sha),target.length(),true).also{dao.putAssets(listOf(it));if(syncBackend()!=SyncBackend.SSH)apiSync.queueAsset(syncWorkspaceId(),it);loadEditable(noteId)?.let{n->save(n)};requestSyncIfConfigured()}
+    }
+    suspend fun appendVoiceTranscript(
+        noteId: String,
+        segmentText: String,
+        segmentStartMs: Long,
+        includeTimestamps: Boolean,
+        startNewParagraph: Boolean,
+        fallbackDraft: NoteEntity? = null,
+    ): NoteEntity? = withContext(Dispatchers.IO) {
+        if (segmentText.isBlank() || permanentlyDeletedNoteIds.contains(noteId) || trashedNoteIds.contains(noteId)) return@withContext null
+        val pending = pendingDrafts.remove(noteId)
+        draftJobs.remove(noteId)?.cancelAndJoin()
+        val current = pending ?: loadEditable(noteId) ?: fallbackDraft ?: return@withContext null
+        if (current.deletedAt != null) return@withContext null
+        val nextBody = io.github.notebook.android.voice.VoiceAudioFormatters.appendSegmentToNoteBody(
+            existingBody = current.body,
+            segmentText = segmentText,
+            segmentStartMs = segmentStartMs,
+            includeTimestamps = includeTimestamps,
+            startNewParagraph = startNewParagraph,
+        )
+        discardUnsavedMarker(noteId)
+        save(current.copy(body = nextBody))
+    }
     suspend fun importText(uri:android.net.Uri,folder:FolderEntity?):NoteEntity=withContext(Dispatchers.IO){
         val resolver=appContext.contentResolver;var displayName="导入笔记";var declaredSize:Long?=null
         resolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME,android.provider.OpenableColumns.SIZE),null,null,null)?.use{cursor->if(cursor.moveToFirst()){displayName=cursor.getString(0)?:displayName;if(!cursor.isNull(1))declaredSize=cursor.getLong(1)}}

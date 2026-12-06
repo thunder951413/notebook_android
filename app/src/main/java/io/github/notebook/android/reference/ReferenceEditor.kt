@@ -252,7 +252,7 @@ internal fun ReferenceEditorBody(
             Modifier.fillMaxWidth().padding(vertical = 12.dp),
             contentAlignment = Alignment.Center,
         ) {
-            FloatingPill(Modifier.width(208.dp).horizontalScroll(rememberScrollState())) {
+            FloatingPill(Modifier.width(256.dp).horizontalScroll(rememberScrollState())) {
                 IconButton(
                     { openPanel("format") },
                     Modifier.testTag("format-tools"),
@@ -268,6 +268,13 @@ internal fun ReferenceEditorBody(
                     Text("@", fontSize = 24.sp)
                 }
                 IconButton(onImage) { Icon(Icons.Default.Image, "添加图片") }
+                IconButton(onAudio, Modifier.testTag("editor-voice-button")) {
+                    Icon(
+                        if (recording) Icons.Default.GraphicEq else Icons.Default.Mic,
+                        if (recording) "正在语音录制" else "边录边转文字",
+                        tint = if (recording) MaterialTheme.colorScheme.error else LocalContentColor.current,
+                    )
+                }
                 IconButton({ openPanel("blocks") }) { Icon(Icons.Default.AddCircleOutline, "添加内容") }
             }
         }
@@ -522,7 +529,7 @@ internal fun ReferenceEditorBody(
                                         if (recording) Icons.Default.Stop else Icons.Default.Mic,
                                         null,
                                     )
-                                    Text(if (recording) "停止录音" else "录音附件")
+                                    Text(if (recording) "停止语音录制" else "边录边转文字")
                                 }
                                 TextButton(
                                     {

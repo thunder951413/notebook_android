@@ -138,6 +138,7 @@ internal fun ReferenceHome(
     onSettings: () -> Unit,
     onSync: () -> Unit,
     onImport: () -> Unit,
+    onVoiceNote: () -> Unit = {},
     onAiAssistant: () -> Unit = {},
     onStatus: (String) -> Unit,
     onCardBounds: (Rect) -> Unit = {},
@@ -1235,6 +1236,35 @@ internal fun ReferenceHome(
                             onImport()
                         }
                     }
+                    if (!isTodo) {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier =
+                                Modifier.fillMaxWidth()
+                                    .testTag("create-voice-note")
+                                    .clickable {
+                                        createMenu = false
+                                        onVoiceNote()
+                                    },
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Default.GraphicEq, null, tint = MaterialTheme.colorScheme.tertiary)
+                                Column(Modifier.padding(start = 12.dp)) {
+                                    Text("语音速记", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                    Text(
+                                        "边录边转文字，支持实时查看声波与识别正文",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (folder != null) {
                         Surface(
                             shape = RoundedCornerShape(24.dp),
@@ -1387,6 +1417,9 @@ internal fun ReferenceHome(
                 Button(
                     {
                         swipeDelete = null
+                        if (io.github.notebook.android.voice.VoiceRecorder.state.value.noteId == note.id) {
+                            io.github.notebook.android.voice.VoiceRecorder.cancelAndDiscard()
+                        }
                         perform("已移入最近删除") { repo.moveToTrash(note.id) }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
@@ -1411,6 +1444,9 @@ internal fun ReferenceHome(
                 Button(
                     {
                         confirmAction = null
+                        if (io.github.notebook.android.voice.VoiceRecorder.state.value.noteId in selected) {
+                            io.github.notebook.android.voice.VoiceRecorder.cancelAndDiscard()
+                        }
                         perform(if (action == "permanent") "已彻底删除" else "已移入最近删除") {
                             selected.forEach {
                                 if (action == "permanent") repo.deletePermanently(it)
