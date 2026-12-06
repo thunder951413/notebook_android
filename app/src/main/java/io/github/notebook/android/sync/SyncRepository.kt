@@ -281,9 +281,10 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
     fun ttsUsedChars():Long=prefs.getLong("ttsUsedChars",0L)
     @Synchronized fun addTtsUsedChars(count:Long){prefs.edit().putLong("ttsUsedChars",ttsUsedChars()+count.coerceAtLeast(0)).apply()}
     fun resetTtsUsage(){check(prefs.edit().putLong("ttsUsedChars",0L).commit()){"用量清零失败，请重试"}}
-    fun webdavSettings()=WebdavSettings(prefs.getString("webdavBaseUrl","https://dav.jianguoyun.com/dav/")!!,prefs.getString("webdavUser","")!!,prefs.getString("webdavAppPassword","")!!,prefs.getString("webdavPath","notebook_backup")!!,prefs.getString("webdavSyncPassword","")!!)
-    fun saveWebdavSettings(s:WebdavSettings){check(prefs.edit().putString("syncBackend",SyncBackend.WEBDAV.name).putString("webdavBaseUrl",s.baseUrl.trim()).putString("webdavUser",s.username.trim()).putString("webdavAppPassword",s.appPassword).putString("webdavPath",s.remotePath.trim()).putString("webdavSyncPassword",s.syncPassword).commit()){ "同步配置保存失败，请重试" }}
+    fun webdavSettings()=WebdavSettings(prefs.getString("webdavBaseUrl","https://dav.jianguoyun.com/dav/")!!,prefs.getString("webdavUser","")!!,prefs.getString("webdavAppPassword","")!!,prefs.getString("webdavPath","notebook_backup")!!,prefs.getString("webdavSyncPassword","")!!,WebdavV5RolloutMode.fromWire(prefs.getString("webdavV5Mode","off")))
+    fun saveWebdavSettings(s:WebdavSettings){check(prefs.edit().putString("syncBackend",SyncBackend.WEBDAV.name).putString("webdavBaseUrl",s.baseUrl.trim()).putString("webdavUser",s.username.trim()).putString("webdavAppPassword",s.appPassword).putString("webdavPath",s.remotePath.trim()).putString("webdavSyncPassword",s.syncPassword).putString("webdavV5Mode",s.v5Mode.wireName).commit()){ "同步配置保存失败，请重试" }}
     suspend fun testWebdav(settings: WebdavSettings = webdavSettings()):WebdavTestResult=webdavSync.test(settings)
+    suspend fun inspectWebdavV5Status(settings: WebdavSettings = webdavSettings()):WebdavV5RepositoryStatus=webdavSync.inspectV5Status(settings)
     suspend fun syncCompletionMessage():String {
         val notices=buildList{
             if(syncBackend()==SyncBackend.WEBDAV){

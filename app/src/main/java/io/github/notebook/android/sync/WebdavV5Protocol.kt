@@ -1,18 +1,71 @@
 package io.github.notebook.android.sync
 
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.util.TreeMap
+import java.util.TreeSet
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
+/** Experimental WebDAV v5 rollout mode (`docs/JIANGUOYUN_SYNC_V5.md` §11–§12). */
+enum class WebdavV5RolloutMode(val wireName: String) {
+    OFF("off"),
+    READ_ONLY("read-only"),
+    DUAL_WRITE("dual-write");
+
+    val readsV5: Boolean
+        get() = this == READ_ONLY || this == DUAL_WRITE
+
+    val supportsV5Write: Boolean
+        get() = this == DUAL_WRITE
+
+    companion object {
+        fun fromWire(raw: String?): WebdavV5RolloutMode = when (raw?.trim()) {
+            "read-only", "readonly", "v5-read" -> READ_ONLY
+            "dual-write", "dual", "v5-dual" -> DUAL_WRITE
+            else -> OFF
+        }
+    }
+}
+
+data class WebdavV5DeviceSummary(
+    val deviceId: String,
+    val generation: Long,
+    val lastSeq: Long,
+    val segmentCount: Int,
+    val hasSnapshot: Boolean,
+)
+
+data class WebdavV5RepositoryStatus(
+    val mode: WebdavV5RolloutMode,
+    val manifestReadProtocol: Long?,
+    val manifestWriteProtocol: Long?,
+    val migrationId: String?,
+    val v4DeviceCount: Int,
+    val v5DeviceCount: Int,
+    val v5Devices: List<WebdavV5DeviceSummary>,
+    val canWriteV4: Boolean,
+)
+
+internal interface WebdavV5RemoteStore {
+    val rootPath: String
+    fun listNames(path: String): List<String>
+    fun getText(path: String, maxBytes: Int): String?
+    fun getBytes(path: String, maxBytes: Int): ByteArray?
+    fun putBytesWithParent(path: String, bytes: ByteArray)
+}
+
 /**
- * WebDAV v5 segmented causal sync protocol core (`docs/JIANGUOYUN_SYNC_V5.md`).
+ * WebDAV v5 segmented causal sync protocol core & Phase C transport (`docs/JIANGUOYUN_SYNC_V5.md`).
  *
  * Byte-for-byte compatible with `@notebook/sync-contract` (TypeScript) and
  * `crates/notebook-sync/src/v5.rs` (Rust), verified against shared vectors in
@@ -21,15 +74,21 @@ import java.util.zip.GZIPOutputStream
 internal object WebdavV5Protocol {
     const val SCHEMA_VERSION = 5L
     const val MAX_HEAD_BYTES = 128 * 1024
+    const val MAX_SEGMENT_BYTES = 16 * 1024 * 1024
+    const val MAX_SNAPSHOT_COMPRESSED_BYTES = 32 * 1024 * 1024
     const val MAX_SNAPSHOT_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
     const val SNAPSHOT_SEGMENT_COUNT_THRESHOLD = 64
     const val SNAPSHOT_SEGMENT_BYTES_THRESHOLD = 8L * 1024 * 1024
     const val SAFE_DEVICE_COUNT_LIMIT = 64
+    private const val MAX_V5_REVISION_ENTRIES = 256
+    private const val MAX_V5_REVISION_BYTES = 2 * 1024 * 1024
+    private const val V4_VER_MARKER = "${'$'}v4Ver"
 
     private val UUID_RE = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", RegexOption.IGNORE_CASE)
     private val HEX64_LOWER = Regex("^[0-9a-f]{64}$")
     private val INTEGER_TEXT = Regex("^\\d+$")
     private val rawGson = GsonBuilder().disableHtmlEscaping().serializeNulls().create()
+    private val compactGson = GsonBuilder().disableHtmlEscaping().create()
 
     data class SnapshotRefV5(
         val lastSeq: Long,
@@ -94,6 +153,36 @@ internal object WebdavV5Protocol {
         val downloadSegments: List<SegmentRefV5>,
     )
 
+    data class BuiltSegmentV5(
+        val entries: List<SegmentEntryV5>,
+        val jsonlText: String,
+        val ref: SegmentRefV5,
+    )
+
+    data class MigrationAuditReportV5(
+        val ok: Boolean,
+        val stateEntityCount: Int,
+        val tombstoneCount: Int,
+        val revisionCount: Int,
+        val objectCount: Int,
+        val v4Fingerprint: String,
+        val v5BaselineSha256: String,
+        val deviceLastSeqs: Map<String, Long>,
+        val mismatches: List<String>,
+    )
+
+    data class PulledV5Peer(
+        val deviceId: String,
+        val resetCursor: Boolean,
+        val entries: List<WebdavJournalEntry>,
+    )
+
+    data class PullV5PeersResult(
+        val peers: List<PulledV5Peer>,
+        val v5DeviceIds: List<String>,
+        val warnings: List<String>,
+    )
+
     enum class CausalRelationV5(val wireName: String) {
         IDEMPOTENT("idempotent"),
         FAST_FORWARD("fast-forward"),
@@ -130,6 +219,27 @@ internal object WebdavV5Protocol {
 
     fun quarantinePath(root: String, fileName: String): String =
         "${safeRemotePath(root)}/quarantine/$fileName"
+
+    private fun relativeSegmentPath(
+        deviceId: String,
+        generation: Long,
+        firstSeq: Long,
+        lastSeq: Long,
+        sha256: String,
+    ): String = "devices/$deviceId/segments/$generation-$firstSeq-$lastSeq-$sha256.jsonl"
+
+    private fun relativeSnapshotPath(
+        deviceId: String,
+        generation: Long,
+        lastSeq: Long,
+        sha256: String,
+    ): String = "devices/$deviceId/snapshots/$generation-$lastSeq-$sha256.jsonl.gz"
+
+    internal fun resolveRefPath(root: String, refPath: String): String {
+        val cleanRoot = safeRemotePath(root)
+        val cleanRel = safeRemotePath(refPath)
+        return if (cleanRel.startsWith("$cleanRoot/")) cleanRel else "$cleanRoot/$cleanRel"
+    }
 
     /** Deterministic key-sorted JSON serialization matching Rust `canonical_json_v5` and TS `canonicalJsonV5`. */
     fun canonicalJson(element: JsonElement?): String {
@@ -185,6 +295,86 @@ internal object WebdavV5Protocol {
 
     private fun JsonElement?.nonBlankString(): String? =
         this?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString?.takeIf { it.isNotBlank() }
+
+    /** Serializes [SegmentEntryV5] with exact Rust/TypeScript wire field presence (`parent: null`, optional `objectHash`). */
+    fun serializeSegmentEntry(entry: SegmentEntryV5): String {
+        val obj = JsonObject().apply {
+            addProperty("seq", entry.seq)
+            addProperty("operationId", entry.operationId)
+            addProperty("deviceId", entry.deviceId)
+            addProperty("ts", entry.ts)
+            addProperty("type", entry.type)
+            addProperty("id", entry.id)
+            addProperty("op", entry.op)
+            if (entry.parent != null) {
+                add(
+                    "parent",
+                    JsonObject().apply {
+                        addProperty("deviceId", entry.parent.deviceId)
+                        addProperty("seq", entry.parent.seq)
+                        if (entry.parent.segment != null) addProperty("segment", entry.parent.segment)
+                        addProperty("entryHash", entry.parent.entryHash)
+                    },
+                )
+            } else {
+                add("parent", JsonNull.INSTANCE)
+            }
+            addProperty("entryHash", entry.entryHash)
+            add("payload", entry.payload)
+            if (entry.objectHash != null) {
+                addProperty("objectHash", entry.objectHash)
+            }
+        }
+        return rawGson.toJson(obj)
+    }
+
+    /** Serializes [DeviceHeadV5] omitting `snapshot` when null (matching Rust `skip_serializing_if` & TS `zod.optional()`). */
+    fun serializeDeviceHead(head: DeviceHeadV5): String {
+        val obj = JsonObject().apply {
+            addProperty("schemaVersion", head.schemaVersion)
+            addProperty("deviceId", head.deviceId)
+            addProperty("generation", head.generation)
+            addProperty("lastSeq", head.lastSeq)
+            addProperty("updatedAt", head.updatedAt)
+            if (head.snapshot != null) {
+                add(
+                    "snapshot",
+                    JsonObject().apply {
+                        addProperty("lastSeq", head.snapshot.lastSeq)
+                        addProperty("path", head.snapshot.path)
+                        addProperty("sha256", head.snapshot.sha256)
+                        addProperty("byteSize", head.snapshot.byteSize)
+                    },
+                )
+            }
+            val segArr = JsonArray()
+            for (seg in head.segments) {
+                segArr.add(
+                    JsonObject().apply {
+                        addProperty("firstSeq", seg.firstSeq)
+                        addProperty("lastSeq", seg.lastSeq)
+                        addProperty("path", seg.path)
+                        addProperty("sha256", seg.sha256)
+                        addProperty("byteSize", seg.byteSize)
+                    },
+                )
+            }
+            add("segments", segArr)
+        }
+        return compactGson.toJson(obj)
+    }
+
+    fun serializeProtocolManifest(manifest: ProtocolManifestV5): String {
+        val obj = JsonObject().apply {
+            addProperty("readProtocol", manifest.readProtocol)
+            addProperty("writeProtocol", manifest.writeProtocol)
+            if (manifest.migrationId != null) addProperty("migrationId", manifest.migrationId)
+            if (manifest.v4Fingerprint != null) addProperty("v4Fingerprint", manifest.v4Fingerprint)
+            if (manifest.v5BaselineSha256 != null) addProperty("v5BaselineSha256", manifest.v5BaselineSha256)
+            addProperty("updatedAt", manifest.updatedAt)
+        }
+        return compactGson.toJson(obj)
+    }
 
     fun parseDeviceHead(text: String, expectedDeviceId: String): DeviceHeadV5 {
         val utf8Bytes = text.toByteArray(StandardCharsets.UTF_8)
@@ -318,6 +508,8 @@ internal object WebdavV5Protocol {
         return entries
     }
 
+
+
     private fun normalizeStrongEtag(etag: String?): String? {
         val trimmed = etag?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed.startsWith("W/", ignoreCase = true)) return null
@@ -384,7 +576,7 @@ internal object WebdavV5Protocol {
         if (head.segments.size >= SNAPSHOT_SEGMENT_COUNT_THRESHOLD) return true
         val totalSegmentBytes = head.segments.sumOf { it.byteSize }
         if (totalSegmentBytes >= SNAPSHOT_SEGMENT_BYTES_THRESHOLD) return true
-        val headBytes = serializedHeadBytes ?: rawGson.toJson(head).toByteArray(StandardCharsets.UTF_8).size
+        val headBytes = serializedHeadBytes ?: serializeDeviceHead(head).toByteArray(StandardCharsets.UTF_8).size
         return headBytes >= MAX_HEAD_BYTES
     }
 
@@ -405,18 +597,24 @@ internal object WebdavV5Protocol {
         !(manifest.writeProtocol == SCHEMA_VERSION && !clientSupportsV5Write)
 
     fun parseProtocolManifest(text: String): ProtocolManifestV5 {
+        val utf8Bytes = text.toByteArray(StandardCharsets.UTF_8)
+        require(utf8Bytes.size <= MAX_HEAD_BYTES) { "protocol.json 超过 128 KiB 上限" }
         val obj = runCatching { JsonParser.parseString(text).asJsonObject }
             .getOrElse { throw IllegalArgumentException("protocol.json 格式不正确", it) }
         val readProtocol = obj["readProtocol"].nonNegativeLong() ?: error("protocol.json 缺少 readProtocol")
         val writeProtocol = obj["writeProtocol"].nonNegativeLong() ?: error("protocol.json 缺少 writeProtocol")
         val updatedAt = obj["updatedAt"].nonBlankString() ?: error("protocol.json 缺少 updatedAt")
         require(readProtocol in 4L..5L && writeProtocol in 4L..5L) { "protocol.json 协议版本超出支持范围" }
+        val baselineSha = obj["v5BaselineSha256"]?.takeUnless { it.isJsonNull }?.nonBlankString()
+        if (baselineSha != null) {
+            require(HEX64_LOWER.matches(baselineSha)) { "protocol.json 的 v5BaselineSha256 非法" }
+        }
         return ProtocolManifestV5(
             readProtocol = readProtocol,
             writeProtocol = writeProtocol,
             migrationId = obj["migrationId"]?.takeUnless { it.isJsonNull }?.nonBlankString(),
             v4Fingerprint = obj["v4Fingerprint"]?.takeUnless { it.isJsonNull }?.nonBlankString(),
-            v5BaselineSha256 = obj["v5BaselineSha256"]?.takeUnless { it.isJsonNull }?.nonBlankString(),
+            v5BaselineSha256 = baselineSha,
             updatedAt = updatedAt,
         )
     }
@@ -445,5 +643,535 @@ internal object WebdavV5Protocol {
             }
             return out.toByteArray().toString(StandardCharsets.UTF_8)
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase C Segment Builder, Snapshot Compactor, Migration Audit & Transport
+
+    /**
+     * Converts sequenced v4 journal `JsonObject` rows into an immutable v5 segment
+     * (`.jsonl` body + [SegmentRefV5]), threading per-entity causal [ParentRefV5] pointers
+     * identically to Rust `build_segment_from_v4_entries_v5` and TS `buildSegmentEntriesV5`.
+     */
+    fun buildSegmentFromV4Entries(
+        deviceId: String,
+        generation: Long,
+        entriesWithSeq: List<JsonObject>,
+        entityHeads: MutableMap<String, ParentRefV5> = mutableMapOf(),
+    ): BuiltSegmentV5? {
+        if (entriesWithSeq.isEmpty()) return null
+        val built = ArrayList<SegmentEntryV5>(entriesWithSeq.size)
+        for (row in entriesWithSeq) {
+            val seq = row["seq"].nonNegativeLong()?.takeIf { it > 0L }
+                ?: error("v5 分段构建需要正整数 seq")
+            val entityType = row["type"].nonBlankString() ?: error("v5 分段构建缺少 type")
+            val id = row["id"].nonBlankString() ?: error("v5 分段构建缺少 id")
+            val op = row["op"].nonBlankString()?.takeIf { it == "upsert" || it == "delete" }
+                ?: error("v5 分段构建 op 非法")
+            val ts = row["ts"].nonBlankString() ?: Instant.now().toString()
+            val operationId = row["operationId"].nonBlankString()
+                ?: "$deviceId:$generation:$seq:$entityType:$id"
+            val objectHash = row["hash"]?.takeUnless { it.isJsonNull }?.nonBlankString()
+                ?.lowercase()
+                ?.takeIf { HEX64_LOWER.matches(it) }
+            val payload = row["payload"]?.takeIf { it.isJsonObject }?.asJsonObject?.deepCopy() ?: JsonObject()
+            val ver = row["ver"].nonNegativeLong()
+            if (ver != null && !payload.has(V4_VER_MARKER)) {
+                payload.addProperty(V4_VER_MARKER, ver)
+            }
+
+            val entityKey = "$entityType:$id"
+            val parent = entityHeads[entityKey]
+            val entryHash = computeEntryHash(operationId, deviceId, entityType, id, op, parent, payload, objectHash)
+            val entry = SegmentEntryV5(
+                seq = seq,
+                operationId = operationId,
+                deviceId = deviceId,
+                ts = ts,
+                type = entityType,
+                id = id,
+                op = op,
+                parent = parent,
+                entryHash = entryHash,
+                payload = payload,
+                objectHash = objectHash,
+            )
+            entityHeads[entityKey] = ParentRefV5(deviceId = deviceId, seq = seq, segment = null, entryHash = entryHash)
+            built.add(entry)
+        }
+        val firstSeq = built.first().seq
+        val lastSeq = built.last().seq
+        val jsonlText = built.joinToString("\n", postfix = "\n") { serializeSegmentEntry(it) }
+        val utf8Bytes = jsonlText.toByteArray(StandardCharsets.UTF_8)
+        val sha256 = WebdavJournalProtocol.sha256(utf8Bytes)
+        val segRef = SegmentRefV5(
+            firstSeq = firstSeq,
+            lastSeq = lastSeq,
+            path = relativeSegmentPath(deviceId, generation, firstSeq, lastSeq, sha256),
+            sha256 = sha256,
+            byteSize = utf8Bytes.size.toLong(),
+        )
+        return BuiltSegmentV5(built, jsonlText, segRef)
+    }
+
+    /** Converts a [SegmentEntryV5] back into Android's [WebdavJournalEntry], restoring `$v4Ver`. */
+    fun segmentEntryToV4JournalEntry(entry: SegmentEntryV5): WebdavJournalEntry {
+        val cleanPayload = entry.payload.deepCopy()
+        val ver = cleanPayload.remove(V4_VER_MARKER).nonNegativeLong()
+            ?: (entry.seq - 1L).coerceAtLeast(0L)
+        return WebdavJournalEntry(
+            seq = entry.seq,
+            ts = entry.ts,
+            op = entry.op,
+            type = entry.type,
+            id = entry.id,
+            ver = ver,
+            hash = entry.objectHash,
+            payload = cleanPayload,
+        )
+    }
+
+    /**
+     * Compacts accumulated [SegmentEntryV5] rows into a sorted `.jsonl.gz` snapshot
+     * preserving latest state per `(type, id)` (including tombstones) and bounded revisions.
+     */
+    fun compactEntriesToSnapshot(
+        deviceId: String,
+        generation: Long,
+        entries: List<SegmentEntryV5>,
+    ): Pair<SnapshotRefV5, ByteArray>? {
+        if (entries.isEmpty()) return null
+        val lastSeq = entries.maxOf { it.seq }
+        val state = LinkedHashMap<String, SegmentEntryV5>()
+        val revisions = LinkedHashMap<String, SegmentEntryV5>()
+        for (entry in entries) {
+            val key = "${entry.type}:${entry.id}"
+            val target = if (entry.type == "revision") revisions else state
+            val prev = target[key]
+            if (prev == null || entry.seq >= prev.seq) {
+                target[key] = entry
+            }
+        }
+
+        val newestRevs = revisions.values.sortedByDescending { it.seq }
+        val keptRevs = mutableListOf<SegmentEntryV5>()
+        var revBytes = 0
+        for (rev in newestRevs) {
+            if (keptRevs.size >= MAX_V5_REVISION_ENTRIES) break
+            val lineBytes = serializeSegmentEntry(rev).toByteArray(StandardCharsets.UTF_8).size + 1
+            if (keptRevs.isNotEmpty() && revBytes + lineBytes > MAX_V5_REVISION_BYTES) break
+            revBytes += lineBytes
+            keptRevs.add(rev)
+        }
+
+        val merged = (state.values + keptRevs).sortedWith(
+            compareBy<SegmentEntryV5> { it.seq }
+                .thenBy { it.type }
+                .thenBy { it.id },
+        )
+        val jsonl = merged.joinToString("\n", postfix = "\n") { serializeSegmentEntry(it) }
+        val compressed = encodeSnapshotGzip(jsonl)
+        val sha256 = WebdavJournalProtocol.sha256(compressed)
+        val snapRef = SnapshotRefV5(
+            lastSeq = lastSeq,
+            path = relativeSnapshotPath(deviceId, generation, lastSeq, sha256),
+            sha256 = sha256,
+            byteSize = compressed.size.toLong(),
+        )
+        return snapRef to compressed
+    }
+
+    private fun collectObjectHashesFromPayload(
+        payload: JsonObject,
+        directHash: String?,
+        out: MutableSet<String>,
+    ) {
+        if (directHash != null && HEX64_LOWER.matches(directHash.lowercase())) {
+            out.add(directHash.lowercase())
+        }
+        for (key in listOf("${'$'}payloadObject", "${'$'}assetObject", "objectHash")) {
+            val h = payload[key]?.takeUnless { it.isJsonNull }?.nonBlankString()?.lowercase()
+            if (h != null && HEX64_LOWER.matches(h)) out.add(h)
+        }
+        val tiptapObjHash = payload["tiptapJson"]?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("${'$'}object")?.takeUnless { it.isJsonNull }?.nonBlankString()?.lowercase()
+        if (tiptapObjHash != null && HEX64_LOWER.matches(tiptapObjHash)) {
+            out.add(tiptapObjHash)
+        }
+    }
+
+    /** Pure §11 migration acceptance verifier matching Rust `verify_v4_to_v5_migration_baseline`. */
+    fun verifyV4ToV5MigrationBaseline(
+        v4Journals: Map<String, List<WebdavJournalEntry>>,
+        v5EntriesByDevice: Map<String, List<SegmentEntryV5>>,
+    ): MigrationAuditReportV5 {
+        val v4State = TreeMap<String, String>()
+        val v4Revs = TreeSet<String>()
+        val v4Objects = TreeSet<String>()
+        val v4LastSeqs = TreeMap<String, Long>()
+
+        for (device in v4Journals.keys.sorted()) {
+            val rows = v4Journals[device].orEmpty()
+            v4LastSeqs[device] = rows.maxOfOrNull { it.seq } ?: 0L
+            for (row in rows) {
+                val key = "$device:${row.type}:${row.id}"
+                if (row.type == "revision") v4Revs.add(key) else v4State[key] = row.op
+                collectObjectHashesFromPayload(row.payload, row.hash, v4Objects)
+            }
+        }
+
+        val v5State = TreeMap<String, String>()
+        val v5Revs = TreeSet<String>()
+        val v5Objects = TreeSet<String>()
+        val v5LastSeqs = TreeMap<String, Long>()
+
+        for (device in v5EntriesByDevice.keys.sorted()) {
+            val rows = v5EntriesByDevice[device].orEmpty()
+            v5LastSeqs[device] = rows.maxOfOrNull { it.seq } ?: 0L
+            for (row in rows) {
+                val key = "$device:${row.type}:${row.id}"
+                if (row.type == "revision") v5Revs.add(key) else v5State[key] = row.op
+                collectObjectHashesFromPayload(row.payload, row.objectHash, v5Objects)
+            }
+        }
+
+        val mismatches = mutableListOf<String>()
+        if (v4LastSeqs != v5LastSeqs) {
+            mismatches.add("设备末尾序号不一致：v4=$v4LastSeqs, v5=$v5LastSeqs")
+        }
+        if (v4State != v5State) {
+            mismatches.add("状态实体或墓碑集合不一致：v4=${v4State.size} 项, v5=${v5State.size} 项")
+        }
+        if (v4Revs != v5Revs) {
+            mismatches.add("版本历史数不一致：v4=${v4Revs.size} 项, v5=${v5Revs.size} 项")
+        }
+        if (v4Objects != v5Objects) {
+            mismatches.add("关联对象哈希集合不一致：v4=${v4Objects.size} 项, v5=${v5Objects.size} 项")
+        }
+
+        val tombstoneCount = v5State.values.count { it == "delete" }
+        val stateEntityCount = (v5State.size - tombstoneCount).coerceAtLeast(0)
+        fun fingerprintJson(
+            lastSeqs: Map<String, Long>,
+            objects: Set<String>,
+            revCount: Int,
+            state: Map<String, String>,
+        ): JsonObject = JsonObject().apply {
+            add("lastSeqs", JsonObject().apply { lastSeqs.forEach { (k, v) -> addProperty(k, v) } })
+            add("objects", JsonArray().apply { objects.forEach { add(it) } })
+            addProperty("revs", revCount)
+            add("state", JsonObject().apply { state.forEach { (k, v) -> addProperty(k, v) } })
+        }
+
+        val v4Fp = WebdavJournalProtocol.sha256(
+            canonicalJson(fingerprintJson(v4LastSeqs, v4Objects, v4Revs.size, v4State)).toByteArray(StandardCharsets.UTF_8),
+        )
+        val v5Fp = WebdavJournalProtocol.sha256(
+            canonicalJson(fingerprintJson(v5LastSeqs, v5Objects, v5Revs.size, v5State)).toByteArray(StandardCharsets.UTF_8),
+        )
+
+        return MigrationAuditReportV5(
+            ok = mismatches.isEmpty(),
+            stateEntityCount = stateEntityCount,
+            tombstoneCount = tombstoneCount,
+            revisionCount = v5Revs.size,
+            objectCount = v5Objects.size,
+            v4Fingerprint = v4Fp,
+            v5BaselineSha256 = v5Fp,
+            deviceLastSeqs = v5LastSeqs,
+            mismatches = mismatches,
+        )
+    }
+
+    internal fun readProtocolManifestIfPresent(store: WebdavV5RemoteStore): ProtocolManifestV5? {
+        val text = store.getText(protocolManifestPath(store.rootPath), MAX_HEAD_BYTES) ?: return null
+        return parseProtocolManifest(text)
+    }
+
+    internal fun enforceWriteGate(store: WebdavV5RemoteStore, mode: WebdavV5RolloutMode) {
+        if (mode == WebdavV5RolloutMode.OFF) return
+        val manifest = readProtocolManifestIfPresent(store) ?: return
+        if (!canClientWriteRepository(manifest, mode.supportsV5Write)) {
+            throw IOException(
+                "远端仓库已切换至 WebDAV v5 写入协议（writeProtocol=5），当前客户端处于只读模式，请切换至 v5 分段双写或升级客户端以防数据分叉",
+            )
+        }
+    }
+
+    internal fun inspectRepository(
+        store: WebdavV5RemoteStore,
+        mode: WebdavV5RolloutMode,
+    ): WebdavV5RepositoryStatus {
+        val root = store.rootPath
+        val manifest = readProtocolManifestIfPresent(store)
+        val v4DeviceCount = store.listNames("$root/journal")
+            .filter { it.endsWith(".jsonl") }
+            .map { it.removeSuffix(".jsonl") }
+            .filter { UUID_RE.matches(it) }
+            .distinct()
+            .size
+
+        val v5DeviceIds = store.listNames("$root/devices")
+            .filter { UUID_RE.matches(it) }
+            .distinct()
+            .sorted()
+        if (v5DeviceIds.size > SAFE_DEVICE_COUNT_LIMIT) {
+            throw IOException("远端 v5 设备目录数量（${v5DeviceIds.size}）超过安全上限 $SAFE_DEVICE_COUNT_LIMIT，请先执行仓库维护")
+        }
+
+        val summaries = mutableListOf<WebdavV5DeviceSummary>()
+        for (deviceId in v5DeviceIds) {
+            val headText = store.getText(deviceHeadPath(root, deviceId), MAX_HEAD_BYTES) ?: continue
+            val head = runCatching { parseDeviceHead(headText, deviceId) }.getOrNull() ?: continue
+            summaries.add(
+                WebdavV5DeviceSummary(
+                    deviceId = deviceId,
+                    generation = head.generation,
+                    lastSeq = head.lastSeq,
+                    segmentCount = head.segments.size,
+                    hasSnapshot = head.snapshot != null,
+                ),
+            )
+        }
+
+        val canWriteV4 = manifest?.let { canClientWriteRepository(it, clientSupportsV5Write = false) } ?: true
+        return WebdavV5RepositoryStatus(
+            mode = mode,
+            manifestReadProtocol = manifest?.readProtocol,
+            manifestWriteProtocol = manifest?.writeProtocol,
+            migrationId = manifest?.migrationId,
+            v4DeviceCount = v4DeviceCount,
+            v5DeviceCount = summaries.size,
+            v5Devices = summaries,
+            canWriteV4 = canWriteV4,
+        )
+    }
+
+    private fun loadAllEntriesForCompaction(store: WebdavV5RemoteStore, head: DeviceHeadV5): List<SegmentEntryV5> {
+        val all = mutableListOf<SegmentEntryV5>()
+        val root = store.rootPath
+        head.snapshot?.let { snap ->
+            val path = resolveRefPath(root, snap.path)
+            val bytes = store.getBytes(path, MAX_SNAPSHOT_COMPRESSED_BYTES)
+                ?: throw IOException("v5 快照文件缺失：$path")
+            if (bytes.size.toLong() != snap.byteSize || WebdavJournalProtocol.sha256(bytes) != snap.sha256) {
+                throw IOException("v5 快照大小或 SHA-256 校验失败")
+            }
+            val jsonl = decodeSnapshotGzip(bytes)
+            all.addAll(parseSegment(jsonl, head.deviceId, 1L, snap.lastSeq))
+        }
+        for (seg in head.segments) {
+            val path = resolveRefPath(root, seg.path)
+            val bytes = store.getBytes(path, MAX_SEGMENT_BYTES)
+                ?: throw IOException("v5 分段文件缺失：$path")
+            if (bytes.size.toLong() != seg.byteSize || WebdavJournalProtocol.sha256(bytes) != seg.sha256) {
+                throw IOException("v5 分段大小或 SHA-256 校验失败")
+            }
+            val text = bytes.toString(StandardCharsets.UTF_8)
+            all.addAll(parseSegment(text, head.deviceId, seg.firstSeq, seg.lastSeq))
+        }
+        return all
+    }
+
+    /**
+     * Publishes an immutable v5 segment (and optional compacted `.jsonl.gz` snapshot)
+     * followed by `devices/<device>/head.json` as the single atomic commit point (§5).
+     */
+    internal fun publishDualWriteSegment(
+        store: WebdavV5RemoteStore,
+        deviceId: String,
+        appendedEntriesWithSeq: List<JsonObject>,
+    ): DeviceHeadV5 {
+        val root = store.rootPath
+        val headPath = deviceHeadPath(root, deviceId)
+        val existingHead = store.getText(headPath, MAX_HEAD_BYTES)?.let { parseDeviceHead(it, deviceId) }
+        val generation = existingHead?.generation ?: 1L
+
+        val entityHeads = LinkedHashMap<String, ParentRefV5>()
+        if (existingHead != null) {
+            runCatching { loadAllEntriesForCompaction(store, existingHead) }.getOrNull()?.forEach { entry ->
+                entityHeads["${entry.type}:${entry.id}"] = ParentRefV5(
+                    deviceId = entry.deviceId,
+                    seq = entry.seq,
+                    segment = null,
+                    entryHash = entry.entryHash,
+                )
+            }
+        }
+
+        val built = buildSegmentFromV4Entries(deviceId, generation, appendedEntriesWithSeq, entityHeads)
+            ?: return existingHead ?: error("没有可发布的 v5 分段记录")
+
+        var nextSnapshot = existingHead?.snapshot
+        val nextSegments = existingHead?.segments?.toMutableList() ?: mutableListOf()
+        val overlapsPrior = (nextSegments.lastOrNull()?.let { built.ref.firstSeq <= it.lastSeq } == true) ||
+            (nextSnapshot?.let { built.ref.firstSeq <= it.lastSeq } == true)
+
+        val (effectiveEntries, nextGeneration) = if (overlapsPrior) {
+            nextSnapshot = null
+            nextSegments.clear()
+            val bumpedGen = generation + 1L
+            val bumpedBuilt = buildSegmentFromV4Entries(deviceId, bumpedGen, appendedEntriesWithSeq, mutableMapOf())!!
+            store.putBytesWithParent(
+                resolveRefPath(root, bumpedBuilt.ref.path),
+                bumpedBuilt.jsonlText.toByteArray(StandardCharsets.UTF_8),
+            )
+            nextSegments.add(bumpedBuilt.ref)
+            bumpedBuilt.entries to bumpedGen
+        } else {
+            store.putBytesWithParent(
+                resolveRefPath(root, built.ref.path),
+                built.jsonlText.toByteArray(StandardCharsets.UTF_8),
+            )
+            nextSegments.add(built.ref)
+            built.entries to generation
+        }
+
+        val updatedAt = Instant.now().toString()
+        var candidateHead = DeviceHeadV5(
+            schemaVersion = SCHEMA_VERSION,
+            deviceId = deviceId,
+            generation = nextGeneration,
+            lastSeq = nextSegments.last().lastSeq,
+            updatedAt = updatedAt,
+            snapshot = nextSnapshot,
+            segments = nextSegments,
+        )
+
+        if (shouldCreateSnapshot(candidateHead)) {
+            val allEntries = buildList {
+                if (existingHead != null && !overlapsPrior) {
+                    addAll(runCatching { loadAllEntriesForCompaction(store, existingHead) }.getOrDefault(emptyList()))
+                }
+                addAll(effectiveEntries)
+            }
+            compactEntriesToSnapshot(deviceId, candidateHead.generation, allEntries)?.let { (snapRef, gzBytes) ->
+                store.putBytesWithParent(resolveRefPath(root, snapRef.path), gzBytes)
+                candidateHead = candidateHead.copy(snapshot = snapRef, segments = emptyList())
+            }
+        }
+
+        store.putBytesWithParent(headPath, serializeDeviceHead(candidateHead).toByteArray(StandardCharsets.UTF_8))
+
+        if (readProtocolManifestIfPresent(store) == null) {
+            val manifest = ProtocolManifestV5(
+                readProtocol = 5L,
+                writeProtocol = 4L,
+                updatedAt = updatedAt,
+            )
+            store.putBytesWithParent(
+                protocolManifestPath(root),
+                serializeProtocolManifest(manifest).toByteArray(StandardCharsets.UTF_8),
+            )
+        }
+        return candidateHead
+    }
+
+    /**
+     * Reads unread records from v5 `devices/<id>/head.json` peers during Phase C
+     * `read-only` or `dual-write` pulls, skipping peers whose v4 journal already
+     * supplied equal or newer sequences in the same pull round.
+     */
+    internal fun pullV5Peers(
+        store: WebdavV5RemoteStore,
+        knownSeqs: Map<String, Long>,
+        v4MaxSeqs: Map<String, Long>,
+    ): PullV5PeersResult {
+        val root = store.rootPath
+        val v5Devices = store.listNames("$root/devices")
+            .filter { UUID_RE.matches(it) }
+            .distinct()
+            .sorted()
+        if (v5Devices.size > SAFE_DEVICE_COUNT_LIMIT) {
+            throw IOException("远端 v5 设备数（${v5Devices.size}）超过安全阈值 $SAFE_DEVICE_COUNT_LIMIT")
+        }
+
+        val peers = mutableListOf<PulledV5Peer>()
+        val warnings = mutableListOf<String>()
+
+        for (deviceId in v5Devices) {
+            val headText = store.getText(deviceHeadPath(root, deviceId), MAX_HEAD_BYTES) ?: continue
+            val head = try {
+                parseDeviceHead(headText, deviceId)
+            } catch (error: Exception) {
+                warnings.add("v5 设备 $deviceId 头校验失败：${error.message}")
+                continue
+            }
+            if ((v4MaxSeqs[deviceId] ?: 0L) >= head.lastSeq) continue
+
+            val known = maxOf(knownSeqs[deviceId] ?: 0L, v4MaxSeqs[deviceId] ?: 0L)
+            val plan = planDevicePull(head, known, cachedEtag = null, listedEtag = null)
+            if (plan.resetCursor) {
+                warnings.add("v5 设备 $deviceId 序号从 $known 回退到 ${head.lastSeq}，已从快照重新读取")
+            }
+
+            val deviceRows = mutableListOf<SegmentEntryV5>()
+            var peerFailed = false
+            plan.downloadSnapshot?.let { snapshot ->
+                val path = runCatching { resolveRefPath(root, snapshot.path) }.getOrElse {
+                    warnings.add(it.message ?: "v5 快照路径非法")
+                    peerFailed = true
+                    ""
+                }
+                if (!peerFailed) {
+                    val bytes = store.getBytes(path, MAX_SNAPSHOT_COMPRESSED_BYTES)
+                    if (bytes == null) {
+                        warnings.add("v5 设备 $deviceId 快照文件缺失")
+                        peerFailed = true
+                    } else if (bytes.size.toLong() != snapshot.byteSize || WebdavJournalProtocol.sha256(bytes) != snapshot.sha256) {
+                        warnings.add("v5 设备 $deviceId 快照字节数或哈希不匹配")
+                        peerFailed = true
+                    } else {
+                        runCatching {
+                            val jsonl = decodeSnapshotGzip(bytes)
+                            parseSegment(jsonl, deviceId, 1L, snapshot.lastSeq)
+                        }.onSuccess { rows ->
+                            deviceRows.addAll(rows)
+                        }.onFailure { err ->
+                            warnings.add("v5 设备 $deviceId 快照内容非法：${err.message}")
+                            peerFailed = true
+                        }
+                    }
+                }
+            }
+            if (peerFailed) continue
+
+            for (segment in plan.downloadSegments) {
+                val path = runCatching { resolveRefPath(root, segment.path) }.getOrElse {
+                    peerFailed = true
+                    break
+                }
+                val bytes = store.getBytes(path, MAX_SEGMENT_BYTES)
+                if (bytes == null) {
+                    warnings.add("v5 设备 $deviceId 分段缺失：${segment.path}")
+                    peerFailed = true
+                    break
+                }
+                if (bytes.size.toLong() != segment.byteSize || WebdavJournalProtocol.sha256(bytes) != segment.sha256) {
+                    warnings.add("v5 设备 $deviceId 分段字节数或哈希不匹配")
+                    peerFailed = true
+                    break
+                }
+                val parsed = runCatching {
+                    parseSegment(bytes.toString(StandardCharsets.UTF_8), deviceId, segment.firstSeq, segment.lastSeq)
+                }.getOrElse { err ->
+                    warnings.add("v5 设备 $deviceId 分段校验失败：${err.message}")
+                    peerFailed = true
+                    emptyList()
+                }
+                if (peerFailed) break
+                deviceRows.addAll(parsed)
+            }
+            if (peerFailed) continue
+
+            val unread = deviceRows
+                .filter { it.seq > plan.effectiveKnownSeq }
+                .map(::segmentEntryToV4JournalEntry)
+            if (unread.isNotEmpty() || plan.resetCursor) {
+                peers.add(PulledV5Peer(deviceId = deviceId, resetCursor = plan.resetCursor, entries = unread))
+            }
+        }
+
+        return PullV5PeersResult(peers = peers, v5DeviceIds = v5Devices, warnings = warnings)
     }
 }

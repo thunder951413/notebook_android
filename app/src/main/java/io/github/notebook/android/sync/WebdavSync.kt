@@ -36,6 +36,8 @@ data class WebdavSettings(
     val remotePath: String = "notebook_backup",
     /** Optional secret used only for private-note encryption (not WebDAV auth). */
     val syncPassword: String = "",
+    /** Experimental WebDAV v5 rollout mode (`off` | `read-only` | `dual-write`). */
+    val v5Mode: WebdavV5RolloutMode = WebdavV5RolloutMode.OFF,
 )
 
 data class WebdavTestResult(val ok: Boolean, val remotePathExists: Boolean, val latencyMs: Long, val message: String)
@@ -431,6 +433,11 @@ class WebdavSyncClient(
         }
     }
 
+    suspend fun inspectV5Status(settings: WebdavSettings): WebdavV5RepositoryStatus = withContext(Dispatchers.IO) {
+        validate(settings)
+        WebdavV5Protocol.inspectRepository(client(settings).asV5RemoteStore(), settings.v5Mode)
+    }
+
     suspend fun sync(settings: WebdavSettings, onProgress: (String) -> Unit = {}) {
         validate(settings)
         withContext(Dispatchers.IO) {
@@ -675,6 +682,44 @@ class WebdavSyncClient(
                 decoded.forEachIndexed{index,entry->if(entry.seq in alreadyApplied || entry.seq in quarantinedSeqs)applied[index]=true}
             })
         }
+        val discoveredDeviceIds = deviceIds.toMutableList()
+        if (settings.v5Mode.readsV5) {
+            val v4MaxSeqs = HashMap<String, Long>()
+            for (dev in candidateIds) {
+                val maxPulled = journals.firstOrNull { it.deviceId == dev }?.entries?.maxOfOrNull { it.seq } ?: 0L
+                v4MaxSeqs[dev] = maxOf(seqs[dev] ?: 0L, maxPulled)
+            }
+            val v5Pulled = WebdavV5Protocol.pullV5Peers(client.asV5RemoteStore(), seqs, v4MaxSeqs)
+            for (v5Dev in v5Pulled.v5DeviceIds) {
+                if (v5Dev !in discoveredDeviceIds) discoveredDeviceIds.add(v5Dev)
+            }
+            for (peer in v5Pulled.peers) {
+                if (peer.resetCursor) {
+                    DiagnosticLogger.log(DiagnosticLevel.WARN, DiagnosticEvent.SYNC_REPOSITORY_RESET, resourceId = peer.deviceId)
+                    seqs[peer.deviceId] = 0L
+                }
+                if (peer.entries.isEmpty()) continue
+                val alreadyApplied = appliedBeyond[peer.deviceId].orEmpty()
+                val quarantinedSeqs = mutableSetOf<Long>()
+                val decoded = peer.entries.map { entry ->
+                    if (entry.seq in alreadyApplied) return@map entry
+                    try {
+                        decodeEntry(client, entry, budget)
+                    } catch (error: Exception) {
+                        val failure = classifyMaterializeFailure(error) ?: throw error
+                        if (failure.reason == QuarantineReason.NEEDS_KEY || failure.reason == QuarantineReason.BAD_KEY) {
+                            retractLocalCleartextIfPublic(entry.type, entry.id, entry.ts)
+                        }
+                        setAside.add(quarantinedRecord(peer.deviceId, entry, failure))
+                        quarantinedSeqs.add(entry.seq)
+                        entry
+                    }
+                }
+                journals.add(JournalReplay(peer.deviceId, decoded, peer.deviceId == ownId).apply {
+                    decoded.forEachIndexed { index, entry -> if (entry.seq in alreadyApplied || entry.seq in quarantinedSeqs) applied[index] = true }
+                })
+            }
+        }
         val bootstrapParents=if(bootstrap)journals.flatMap{it.entries}.groupBy{it.type to it.id}.mapValues{(_,rows)->rows.maxOf{it.ver}} else emptyMap()
         // A compacted journal, or another device's journal, can contain a child
         // before its page. Defer that child without losing its cursor position,
@@ -791,7 +836,7 @@ class WebdavSyncClient(
         for (device in blocked) DiagnosticLogger.log(DiagnosticLevel.WARN, DiagnosticEvent.SYNC_FAILURE, operationId = "device-blocked:${device.code.code}", resourceId = device.deviceId)
         lastBlocked = blocked.filterNot { it.deviceId == ownId && it.code == WebdavBlockCode.JOURNAL_MISSING }
         saveKnownSeqs(settings, seqs)
-        return deviceIds
+        return WebdavProtocolRules.pullOrder(discoveredDeviceIds, { it }, { 0L })
     }
 
     private fun quarantine(settings: WebdavSettings) = WebdavQuarantineStore(prefs, fingerprint(settings))
@@ -1435,6 +1480,9 @@ class WebdavSyncClient(
             dao.apiOutbox(workspace, 200).filter { "${it.entityType}:${it.entityId}" !in conflictKeys },
         )
         if (outgoing.isEmpty() && retractionEntries.isEmpty()) return
+        if (settings.v5Mode != WebdavV5RolloutMode.OFF) {
+            WebdavV5Protocol.enforceWriteGate(client.asV5RemoteStore(), settings.v5Mode)
+        }
         val deviceId = WebdavJournalProtocol.requireDeviceId(webdavDeviceId(prefs))
         val notebookPayloads=JsonParser.parseString(prefs.getString("webdavNotebookPayloads","{}")).asJsonObject
         val entries = mutableListOf<JsonObject>()
@@ -1532,7 +1580,7 @@ class WebdavSyncClient(
         val allEntries = retractionEntries + entries
         if (allEntries.isEmpty()) return
         onProgress("正在提交同步记录…")
-        val pushed = appendJournal(client, deviceId, allEntries, knownSeqs(settings)[deviceId] ?: 0L)
+        val pushed = appendJournal(client, deviceId, allEntries, knownSeqs(settings)[deviceId] ?: 0L, settings.v5Mode)
         headCache.remove(headCacheKey(settings, deviceId))
         for ((key, nextVer) in retractedNextVersions) {
             val type = key.substringBefore(':')
@@ -1558,7 +1606,16 @@ class WebdavSyncClient(
     }
 
     /** WebDAV has no append primitive: fetch the journal, append locally, PUT the whole file. */
-    private fun appendJournal(client: WebdavClient, deviceId: String, entries: List<JsonObject>, minSeq: Long = 0L): Pair<Long, Int> {
+    private fun appendJournal(
+        client: WebdavClient,
+        deviceId: String,
+        entries: List<JsonObject>,
+        minSeq: Long = 0L,
+        v5Mode: WebdavV5RolloutMode = WebdavV5RolloutMode.OFF,
+    ): Pair<Long, Int> {
+        if (v5Mode != WebdavV5RolloutMode.OFF) {
+            WebdavV5Protocol.enforceWriteGate(client.asV5RemoteStore(), v5Mode)
+        }
         val path = client.journalPath(deviceId)
         // A device is the sole writer of its journal. It may have exceeded the
         // 4 MB steady-state limit before this push gets a chance to compact it,
@@ -1595,6 +1652,9 @@ class WebdavSyncClient(
             addProperty("historyEntries", compacted.historyEntries)
         }
         client.putText(client.journalHeadPath(deviceId), gson.toJson(head))
+        if (v5Mode == WebdavV5RolloutMode.DUAL_WRITE && lines.isNotEmpty()) {
+            WebdavV5Protocol.publishDualWriteSegment(client.asV5RemoteStore(), deviceId, lines)
+        }
         return firstSeq to entries.size
     }
 

@@ -58,7 +58,8 @@ fun parseWebdavQrConfig(payload:String):WebdavSettings {
     val remotePath=root.get("remotePath")?.takeUnless{it.isJsonNull}?.asString?.trim().orEmpty()
     require(remotePath.isNotEmpty()){"二维码缺少远端同步目录"}
     val syncPassword=root.get("syncPassword")?.takeUnless{it.isJsonNull}?.asString.orEmpty()
-    return WebdavSettings(baseUrl,username,appPassword,remotePath,syncPassword)
+    val v5Mode=WebdavV5RolloutMode.fromWire(root.get("v5Mode")?.takeUnless{it.isJsonNull}?.asString)
+    return WebdavSettings(baseUrl,username,appPassword,remotePath,syncPassword,v5Mode)
 }
 
 sealed interface ParsedQrConfig {

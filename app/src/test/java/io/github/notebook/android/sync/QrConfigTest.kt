@@ -28,6 +28,13 @@ class WebdavQrConfigTest {
     @Test fun parsesWebdavConfigWithoutSyncPassword(){
         val settings=parseWebdavQrConfig("""{"type":"notebook-webdav","version":1,"baseUrl":"https://dav.jianguoyun.com/dav/","username":"me","appPassword":"pw","remotePath":"dir"}""")
         assertEquals("dir",settings.remotePath);assertTrue(settings.syncPassword.isEmpty())
+        assertEquals(WebdavV5RolloutMode.OFF, settings.v5Mode)
+    }
+    @Test fun parsesWebdavConfigWithOptionalV5RolloutMode(){
+        val dual=parseWebdavQrConfig("""{"type":"notebook-webdav","version":1,"baseUrl":"https://dav.jianguoyun.com/dav/","username":"me","appPassword":"pw","remotePath":"dir","v5Mode":"dual-write"}""")
+        assertEquals(WebdavV5RolloutMode.DUAL_WRITE, dual.v5Mode)
+        val readOnly=parseWebdavQrConfig("""{"type":"notebook-webdav","version":1,"baseUrl":"https://dav.jianguoyun.com/dav/","username":"me","appPassword":"pw","remotePath":"dir","v5Mode":"read-only"}""")
+        assertEquals(WebdavV5RolloutMode.READ_ONLY, readOnly.v5Mode)
     }
     @Test(expected=IllegalArgumentException::class) fun rejectsWebdavConfigWithoutAppPassword(){parseWebdavQrConfig("""{"type":"notebook-webdav","version":1,"baseUrl":"https://dav.jianguoyun.com/dav/","username":"me","remotePath":"dir"}""")}
     @Test(expected=IllegalArgumentException::class) fun rejectsWebdavConfigWithBadUrl(){parseWebdavQrConfig("""{"type":"notebook-webdav","version":1,"baseUrl":"ftp://x","username":"me","appPassword":"pw","remotePath":"dir"}""")}

@@ -73,6 +73,9 @@ class WebdavClient(
         require(appPassword.isNotBlank()) { "请填写 WebDAV 应用密码" }
     }
 
+    internal val rootPath: String
+        get() = root
+
     fun journalPath(deviceId: String) = "$root/journal/$deviceId.jsonl"
     fun journalHeadPath(deviceId: String) = "$root/journal/$deviceId.head.json"
     fun objectPath(hash: String) = "$root/objects/${hash.take(2)}/$hash"
@@ -144,6 +147,20 @@ class WebdavClient(
 
     fun putBytes(path: String, bytes: ByteArray) {
         request("PUT", path, bytes.toRequestBody("application/octet-stream".toMediaType())).use { it.requireStatus("上传 $path 失败") }
+    }
+
+    internal fun putBytesWithDirectory(path: String, bytes: ByteArray) {
+        val parent = path.substringBeforeLast('/', "")
+        if (parent.isNotEmpty()) ensureDirectory(parent)
+        putBytes(path, bytes)
+    }
+
+    internal fun asV5RemoteStore(): WebdavV5RemoteStore = object : WebdavV5RemoteStore {
+        override val rootPath: String get() = this@WebdavClient.root
+        override fun listNames(path: String): List<String> = this@WebdavClient.listNames(path)
+        override fun getText(path: String, maxBytes: Int): String? = this@WebdavClient.getText(path, maxBytes)
+        override fun getBytes(path: String, maxBytes: Int): ByteArray? = this@WebdavClient.getBytes(path, maxBytes)
+        override fun putBytesWithParent(path: String, bytes: ByteArray) = this@WebdavClient.putBytesWithDirectory(path, bytes)
     }
 
     /** DELETE; a resource that is already gone counts as deleted. */

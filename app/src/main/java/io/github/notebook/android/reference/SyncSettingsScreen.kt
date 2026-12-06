@@ -53,10 +53,12 @@ internal fun SettingsFlow(
     var pageFeedback by remember { mutableStateOf<SyncFeedback?>(null) }
     var syncing by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
+    var checkingV5Status by remember { mutableStateOf(false) }
+    var v5Status by remember { mutableStateOf<WebdavV5RepositoryStatus?>(null) }
     var newKey by remember { mutableStateOf<HostKeyConfirmationRequiredException?>(null) }
     var changedKey by remember { mutableStateOf<HostKeyChangedException?>(null) }
     var repairing by remember { mutableStateOf(false) }
-    val busy = syncing || testing || repairing
+    val busy = syncing || testing || checkingV5Status || repairing
 
     fun refreshConfiguration() {
         backend = repo.syncBackend()
@@ -214,7 +216,40 @@ internal fun SettingsFlow(
             syncFeedback?.takeIf { pageFeedback == null }?.let { SyncFeedbackCard(it, syncing) }
             when (current) {
                 SyncSettingsPage.Connection -> WebdavConnection(
-                    webdav, { webdav = it }, busy, ::scan,
+                    settings = webdav,
+                    update = { updated ->
+                        val modeChanged = updated.v5Mode != webdav.v5Mode
+                        webdav = updated
+                        if (modeChanged && updated.baseUrl.isNotBlank() && updated.username.isNotBlank() && updated.appPassword.isNotBlank() && updated.remotePath.isNotBlank()) {
+                            runCatching { repo.saveWebdavSettings(updated) }
+                        }
+                    },
+                    busy = busy,
+                    checkingV5 = checkingV5Status,
+                    v5Status = v5Status,
+                    onScan = ::scan,
+                    onInspectV5 = {
+                        checkingV5Status = true
+                        pageFeedback = SyncFeedback("正在检查远端 WebDAV v5 协议状态…")
+                        scope.launch {
+                            try {
+                                if (webdav.baseUrl.isNotBlank() && webdav.username.isNotBlank() && webdav.appPassword.isNotBlank() && webdav.remotePath.isNotBlank()) {
+                                    repo.saveWebdavSettings(webdav)
+                                    webdav = repo.webdavSettings()
+                                    refreshConfiguration()
+                                }
+                                val status = repo.inspectWebdavV5Status(webdav)
+                                v5Status = status
+                                pageFeedback = SyncFeedback("远端协议状态检查完成（v4 设备 ${status.v4DeviceCount} 台 · v5 设备 ${status.v5DeviceCount} 台）。")
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                pageFeedback = SyncFeedback("协议状态检查失败：${describeSyncError(error)}", error = true)
+                            } finally {
+                                checkingV5Status = false
+                            }
+                        }
+                    },
                     onTest = {
                         testing = true
                         pageFeedback = SyncFeedback("正在检测连接…")
@@ -408,7 +443,10 @@ private fun WebdavConnection(
     settings: WebdavSettings,
     update: (WebdavSettings) -> Unit,
     busy: Boolean,
+    checkingV5: Boolean,
+    v5Status: WebdavV5RepositoryStatus?,
     onScan: () -> Unit,
+    onInspectV5: () -> Unit,
     onTest: () -> Unit,
     onSave: () -> Unit,
 ) {
@@ -436,6 +474,57 @@ private fun WebdavConnection(
             Text("各设备使用同一密钥后，私密笔记、附件和历史会加密同步。密钥只保存在设备上，请保留以便恢复。未配置密钥时，私密内容仅保存在本机。")
         },
     )
+    SettingsSection("实验特性：WebDAV v5 分段因果同步（阶段 C）") {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "默认保持 v4.1 稳定日志；开启阶段 C 可在不破坏现有 v4 仓库的前提下与电脑端双向只读校验或双写不可变 v5 分段与 gzip 快照。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val modeOptions = listOf(
+                WebdavV5RolloutMode.OFF to "稳定默认（仅 v4.1）",
+                WebdavV5RolloutMode.READ_ONLY to "阶段 C 只读校验",
+                WebdavV5RolloutMode.DUAL_WRITE to "阶段 C 分段双写",
+            )
+            for ((mode, label) in modeOptions) {
+                val selected = settings.v5Mode == mode
+                if (selected) {
+                    Button(
+                        onClick = { update(settings.copy(v5Mode = mode)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !busy,
+                    ) { Text(label) }
+                } else {
+                    OutlinedButton(
+                        onClick = { update(settings.copy(v5Mode = mode)) },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !busy,
+                    ) { Text(label) }
+                }
+            }
+            OutlinedButton(
+                onClick = { focus.clearFocus(); onInspectV5() },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !busy,
+            ) {
+                Text(if (checkingV5) "正在检查远端协议…" else "检查远端协议状态")
+            }
+            v5Status?.let { status ->
+                HorizontalDivider()
+                val manifestDesc = if (status.manifestReadProtocol != null && status.manifestWriteProtocol != null) {
+                    "readProtocol=${status.manifestReadProtocol} · writeProtocol=${status.manifestWriteProtocol}"
+                } else {
+                    "未创建 protocol.json（纯 v4.1 仓库）"
+                }
+                Text("协议清单：$manifestDesc", style = MaterialTheme.typography.bodySmall)
+                Text("设备统计：v4 日志设备 ${status.v4DeviceCount} 台 · v5 分段设备 ${status.v5DeviceCount} 台", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "v4 写入门禁：" + if (status.canWriteV4) "允许兼容写入" else "已锁定为 v5 写入（需启用分段双写或升级客户端）",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+    }
     Text(
         "本机访问私密文件夹由设备锁保护，本地数据依赖 Android 系统存储加密。",
         style = MaterialTheme.typography.bodySmall,
