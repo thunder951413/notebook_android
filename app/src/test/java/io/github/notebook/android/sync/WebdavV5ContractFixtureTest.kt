@@ -25,6 +25,9 @@ class WebdavV5ContractFixtureTest {
             "head-v5.json",
             "causal-v5.json",
             "pull-plan-v5.json",
+            "fraction-v5.jsonl",
+            "small-fraction-v5.jsonl",
+            "legacy-android-v5.jsonl",
         )
 
         private const val DESKTOP_DEV = "11111111-2222-4333-8444-555555555555"
@@ -100,7 +103,7 @@ class WebdavV5ContractFixtureTest {
         for (name in NAMES) {
             assertEquals("$name drifted from ${canonical.path}", File(canonical, name).readText(), fixtureText(name))
         }
-        assertEquals("v5 fixture set", NAMES.toSet(), canonical.list()!!.filter { it.endsWith(".json") }.toSet())
+        assertEquals("v5 fixture set", NAMES.toSet(), canonical.list()!!.filter { it.endsWith(".json") || it.endsWith(".jsonl") }.toSet())
     }
 
     @Test
@@ -441,6 +444,7 @@ class WebdavV5ContractFixtureTest {
             WebdavV5Protocol.serializeProtocolManifest(manifest).toByteArray(StandardCharsets.UTF_8),
         )
 
+        assertTrue(runCatching { WebdavV5Protocol.enforceWriteGate(store, WebdavV5RolloutMode.OFF) }.isFailure)
         val blockedResult = runCatching {
             WebdavV5Protocol.enforceWriteGate(store, WebdavV5RolloutMode.READ_ONLY)
         }
@@ -453,5 +457,35 @@ class WebdavV5ContractFixtureTest {
         val status = WebdavV5Protocol.inspectRepository(store, WebdavV5RolloutMode.READ_ONLY)
         assertFalse(status.canWriteV4)
         assertEquals("mig-2026-12-06", status.migrationId)
+    }
+
+    @Test
+    fun missingSegmentPreservesHeadAndRetryRestoresEveryPage() {
+        val store = InMemoryV5Store()
+        for (i in 1L..63L) WebdavV5Protocol.publishDualWriteSegment(store, ANDROID_DEV, listOf(v4Row(i, "page", "p-$i")))
+        val path = store.files.keys.first { it.contains("/segments/") }
+        val headPath = WebdavV5Protocol.deviceHeadPath(store.rootPath, ANDROID_DEV)
+        val old = store.files.getValue(headPath).copyOf()
+        val saved = store.files.remove(path)!!
+        val result = runCatching { WebdavV5Protocol.publishDualWriteSegment(store, ANDROID_DEV, listOf(v4Row(64L,"page","p-64"))) }
+        store.files[path] = saved
+        assertTrue(result.isFailure)
+        assertTrue(old.contentEquals(store.files.getValue(headPath)))
+        WebdavV5Protocol.publishDualWriteSegment(store, ANDROID_DEV, listOf(v4Row(64L,"page","p-64")))
+        val restored = WebdavV5Protocol.pullV5Peers(store, emptyMap(), emptyMap()).peers.single().entries
+        assertEquals(64, restored.size)
+    }
+
+    @Test
+    fun readingPositionsUseCrossPlatformHashesAndAcceptLegacyAndroid() {
+        WebdavV5Protocol.parseSegment(fixtureText("legacy-android-v5.jsonl"), ANDROID_DEV, 1L, 1L)
+        for (fraction in listOf(0.25, 0.0001)) {
+            val entry = v4Row(1L,"reading_position","p-1")
+            entry.getAsJsonObject("payload").addProperty("viewportOffsetFraction",fraction)
+            val text = WebdavV5Protocol.buildSegmentFromV4Entries(ANDROID_DEV,1L,listOf(entry))!!.jsonlText
+            WebdavV5Protocol.parseSegment(text, ANDROID_DEV, 1L, 1L)
+            assertEquals(fixtureText(if (fraction == 0.25) "fraction-v5.jsonl" else "small-fraction-v5.jsonl"), text)
+            WebdavV5Protocol.parseSegment(text.replace("1.0E-4", "0.0001"), ANDROID_DEV, 1L, 1L)
+        }
     }
 }

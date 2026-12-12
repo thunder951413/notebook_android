@@ -156,6 +156,15 @@ internal class NoteNavigationHistory(context: Context) {
 
     fun recent() = read("recent")
 
+    fun observeRecent(refresh: (List<String>) -> Unit): () -> Unit {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "recent" || key == null) refresh(recent())
+        }
+        preferences.registerOnSharedPreferenceChangeListener(listener)
+        refresh(recent())
+        return { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
     fun pinned() = read("pinned")
 
     fun visited(id: String) {

@@ -434,7 +434,7 @@ abstract class NotebookDatabase:RoomDatabase(){ abstract fun dao():NotebookDao
             db.execSQL("CREATE TABLE IF NOT EXISTS remote_revisions (id TEXT NOT NULL, noteId TEXT NOT NULL, createdAt INTEGER NOT NULL, reason TEXT NOT NULL, markdown TEXT NOT NULL, pageIcon TEXT, PRIMARY KEY(id))")
             db.execSQL("CREATE INDEX IF NOT EXISTS index_remote_revisions_noteId ON remote_revisions(noteId)")
         }}
-        fun create(c:Context)=Room.databaseBuilder(c,NotebookDatabase::class.java,"notebook.db").addMigrations(MIGRATION_1_2,MIGRATION_2_3,MIGRATION_3_4,MIGRATION_4_5,MIGRATION_5_6,MIGRATION_6_7,MIGRATION_7_8,MIGRATION_8_9,MIGRATION_9_10,MIGRATION_10_11,MIGRATION_11_12,MIGRATION_12_13).build()
+        fun create(c:Context,name:String="notebook.db")=Room.databaseBuilder(c,NotebookDatabase::class.java,name).addMigrations(MIGRATION_1_2,MIGRATION_2_3,MIGRATION_3_4,MIGRATION_4_5,MIGRATION_5_6,MIGRATION_6_7,MIGRATION_7_8,MIGRATION_8_9,MIGRATION_9_10,MIGRATION_10_11,MIGRATION_11_12,MIGRATION_12_13).build()
     }
 }
 

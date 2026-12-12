@@ -158,6 +158,77 @@ class WebdavSyncTest {
         remotePath = "notebook_backup",
     )
 
+    private fun desktopFixture(): JsonObject = requireNotNull(
+        javaClass.getResourceAsStream("/sync-contract/desktop-restore.json")
+    ).bufferedReader().use { JsonParser.parseReader(it).asJsonObject }
+
+    @Test
+    fun restoreRequiresFreshDedicatedCodeAndStableProtocol() {
+        val inventory = desktopFixture()["inventory"]
+        val now = 2_000_000_000_000L
+        val qr = JsonParser.parseString(
+            """{"type":"notebook-desktop-restore","version":1,"baseUrl":"https://example.invalid","username":"user","appPassword":"test","remotePath":"test"}"""
+        ).asJsonObject.apply {
+            add("inventory", inventory)
+            addProperty("issuedAt", now)
+        }
+        assertEquals(1, parseDesktopRestore(qr, now).expected.tasks)
+        assertTrue(runCatching { parseWebdavQrConfig(qr.toString()) }.isFailure)
+        assertTrue(runCatching { parseDesktopRestore(qr, now + 1_800_001) }.isFailure)
+        assertTrue(runCatching { parseDesktopRestore(qr, now - 120_001) }.isFailure)
+        qr.addProperty("v5Mode", "dual-write")
+        assertTrue(runCatching { parseDesktopRestore(qr, now) }.isFailure)
+    }
+
+    @Test
+    fun restoreReadsWithoutPublishingAndNormalSyncDoesNotEchoDesktop() = runBlocking {
+        val fixture = desktopFixture()
+        val bundle = fixture.getAsJsonObject("bundle")
+        val expected = com.google.gson.Gson().fromJson(fixture["inventory"], DesktopInventory::class.java)
+        val bytes = fixture["attachment"].asString.toByteArray()
+        val hash = WebdavJournalProtocol.sha256(bytes)
+        val peer = "10000000-0000-4000-8000-000000000111"
+        val lines = mutableListOf<String>()
+        for ((collection, type) in listOf(
+            "notebooks" to "notebook", "sections" to "section", "pages" to "page", "documents" to "document",
+            "tags" to "tag", "pageTags" to "page_tag", "taskSteps" to "task_step", "assets" to "asset",
+        )) {
+            for (item in bundle.getAsJsonArray(collection)) {
+                val payload = item.asJsonObject
+                val id = when (type) {
+                    "document" -> payload["pageId"].asString
+                    "page_tag" -> payload["pageId"].asString + ":" + payload["tagId"].asString
+                    else -> payload["id"].asString
+                }
+                if (type == "asset") payload.addProperty("objectHash", hash)
+                lines.add(remoteEntry(lines.size + 1L, type, id, payload))
+            }
+        }
+        webdav.putJournal(peer, lines)
+        webdav.putObject(hash, bytes)
+        client.downloadDesktop(settings(), expected) {}
+        assertTrue(server.requestCount > 0)
+        repeat(server.requestCount) { assertTrue(server.takeRequest().method in setOf("GET", "PROPFIND")) }
+        assertEquals(3, database.dao().allNoteIds().size)
+        prefs.edit().putBoolean("desktopManaged", true).commit()
+        client.sync(settings())
+        assertNull(webdav.journalText(deviceId))
+        assertEquals(0, client.lastRepublished)
+        webdav.files.clear()
+        val failure = runCatching { client.sync(settings()) }.exceptionOrNull()
+        assertTrue(failure.toString(), failure?.message?.contains("停止自动上传") == true)
+        assertNull(webdav.journalText(deviceId))
+    }
+
+    @Test
+    fun restoreRefusesAnEmptyRemoteWithoutCreatingDirectories() = runBlocking {
+        val expected = com.google.gson.Gson().fromJson(desktopFixture()["inventory"], DesktopInventory::class.java)
+        assertTrue(runCatching { client.downloadDesktop(settings(), expected) {} }.isFailure)
+        assertTrue(database.dao().allNoteIds().isEmpty())
+        assertTrue(server.requestCount > 0)
+        repeat(server.requestCount) { assertTrue(server.takeRequest().method in setOf("GET", "PROPFIND")) }
+    }
+
     @Test
     fun connectionTestChecksMissingDirectoryWithoutCreatingIt() = runBlocking {
         server.dispatcher = object : Dispatcher() {
@@ -1339,7 +1410,7 @@ class WebdavSyncTest {
     }
 
     @Test
-    fun `putObject uses HEAD instead of GET and falls back to GET on 405`() = runBlocking {
+    fun `putObject verifies existing bytes and repairs equal length corruption`() = runBlocking {
         val body = "bandwidth-check-" + "y".repeat(3000)
         database.dao().put(note(body = body))
         client.sync(settings())
@@ -1353,11 +1424,11 @@ class WebdavSyncTest {
         api.queueNote(WebdavJournalProtocol.DEFAULT_WORKSPACE_ID, edited)
         client.sync(settings())
 
-        assertTrue(webdav.heads.contains(objectPath))
-        assertFalse(webdav.gets.contains(objectPath))
+        assertTrue(webdav.gets.contains(objectPath))
         assertEquals(putsAfterSeed, webdav.objectPuts.size)
 
-        webdav.headAllowed = false
+        val original = webdav.files.getValue(objectPath).copyOf()
+        webdav.files[objectPath] = ByteArray(original.size)
         webdav.gets.clear()
         val editedAgain = database.dao().get(noteId)!!.copy(body = body, dirty = true)
         database.dao().put(editedAgain)
@@ -1365,7 +1436,8 @@ class WebdavSyncTest {
         client.sync(settings())
 
         assertTrue(webdav.gets.contains(objectPath))
-        assertEquals(putsAfterSeed, webdav.objectPuts.size)
+        assertEquals(putsAfterSeed + 1, webdav.objectPuts.size)
+        assertArrayEquals(original, webdav.files.getValue(objectPath))
     }
 
     @Test

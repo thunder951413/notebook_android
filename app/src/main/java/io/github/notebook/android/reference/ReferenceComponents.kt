@@ -238,7 +238,7 @@ internal fun EmptyNotes(
         if (onRestore != null)
             OutlinedButton(onRestore, shape = CircleShape, modifier = Modifier.testTag("restore-from-cloud")) {
                 Icon(Icons.Default.CloudDownload, null, Modifier.size(18.dp))
-                Text("连接坚果云，恢复已有笔记", Modifier.padding(start = 8.dp))
+                Text("从电脑或坚果云恢复笔记", Modifier.padding(start = 8.dp))
             }
     }
 }

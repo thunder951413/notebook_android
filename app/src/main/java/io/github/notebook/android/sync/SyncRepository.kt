@@ -228,7 +228,13 @@ data class NoteSearchResult(val ids:List<String>,val snippets:Map<String,String>
 /** Compatible with the macOS SSH JSON store. Swift JSONEncoder dates are seconds since 2001-01-01. */
 const val INBOX_NAME="待处理"
 
-class SyncRepository(context:Context, private val dao:NotebookDao,preferences:android.content.SharedPreferences?=null) {
+class SyncRepository(
+    context: Context,
+    private val dao: NotebookDao,
+    preferences: android.content.SharedPreferences? = null,
+    private val libraryId: String = "",
+    private val onlineLibrary: () -> Boolean = { true },
+) {
     private val appContext=context.applicationContext
     private val gson=GsonBuilder().disableHtmlEscaping().create()
     private val appScope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
@@ -254,12 +260,27 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
     fun markUnsaved(noteId:String){setSaveState(noteId,NoteSaveState.Pending)}
     fun acknowledgeSaved(noteId:String){_noteSaveStates.update{states->if(states[noteId]==NoteSaveState.Saved)states-noteId else states}}
     fun clearSaveError(){_saveError.value=null}
-    private val prefs=preferences?:encryptedPrefs(context)
+    private val prefs = preferences ?: createEncryptedPrefs(context, libraryId)
+    // Assistant and speech preferences belong to the device across library switches.
+    private val personalPrefs by lazy {
+        if (preferences != null || libraryId.isEmpty()) prefs else createEncryptedPrefs(appContext, "")
+    }
+    private val _restorePaused = MutableStateFlow(prefs.getBoolean("restorePaused", false))
+    val restorePaused = _restorePaused.asStateFlow()
+
+    internal suspend fun pauseForRestore(paused: Boolean) = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            check(onlineLibrary()) { "原手机库不能开启同步" }
+            check(prefs.edit().putBoolean("restorePaused", paused).commit()) { "保存同步状态失败，请检查存储空间" }
+            _restorePaused.value = paused
+        }
+    }
     private val _lastSyncSuccess = MutableStateFlow(lastSyncSuccessAt())
     val lastSyncSuccess = _lastSyncSuccess.asStateFlow()
     private val privacy=PrivateNoteIndex(prefs,gson)
     private val apiSync=ApiSyncClient(appContext,dao)
-    private val webdavSync=WebdavSyncClient(appContext,dao,prefs,apiSync,privacy=privacy)
+    private val webdavSync=WebdavSyncClient(appContext,dao,prefs,apiSync,privacy=privacy,
+        attachmentRoot = if (libraryId.isEmpty()) "next" else "desktop/$libraryId")
     /** Desktop root page id per library id; see [libraryRootSectionId]. */
     val libraryRootPages=dao.observeApiPagesWithLibraryRootMarker().map{rows->rows.mapNotNull{row->libraryRootSectionId(row.payloadJson)?.let{it to row.pageId}}.toMap()}.distinctUntilChanged()
     val notes=combine(dao.observeNoteSummaries(),libraryRootPages){list,roots->withoutLibraryRoots(list,roots)}
@@ -269,18 +290,18 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
     fun settings()=SshSettings(prefs.getString("host","")!!,prefs.getInt("port",22),prefs.getString("user","")!!,prefs.getString("password","")!!,prefs.getString("path","~/notebook_backup")!!,prefs.getString("fingerprint","")!!,prefs.getString("privateKeyPath","")!!,prefs.getString("privateKeyPassphrase","")!!)
     fun apiSettings()=ApiSyncSettings(prefs.getString("apiBaseUrl","")!!,prefs.getString("apiWorkspaceId","00000000-0000-4000-8000-000000000001")!!,prefs.getString("apiToken","")!!)
     /** AI assistant settings; the API key stays in the encrypted preferences of this device only. */
-    fun aiSettings():io.github.notebook.android.ai.AiSettings{val provider=runCatching{io.github.notebook.android.ai.AiProvider.valueOf(prefs.getString("aiProvider","DeepSeek")!!)}.getOrDefault(io.github.notebook.android.ai.AiProvider.DeepSeek);return io.github.notebook.android.ai.AiSettings(provider,prefs.getString("aiBaseUrl",provider.baseUrl)!!,prefs.getString("aiModel",provider.model)!!,prefs.getString("aiApiKey","")!!)}
-    fun saveAiSettings(s:io.github.notebook.android.ai.AiSettings){check(prefs.edit().putString("aiProvider",s.provider.name).putString("aiBaseUrl",s.baseUrl.trim()).putString("aiModel",s.model.trim()).putString("aiApiKey",s.apiKey.trim()).commit()){"AI 设置保存失败，请重试"}}
+    fun aiSettings():io.github.notebook.android.ai.AiSettings{val provider=runCatching{io.github.notebook.android.ai.AiProvider.valueOf(personalPrefs.getString("aiProvider","DeepSeek")!!)}.getOrDefault(io.github.notebook.android.ai.AiProvider.DeepSeek);return io.github.notebook.android.ai.AiSettings(provider,personalPrefs.getString("aiBaseUrl",provider.baseUrl)!!,personalPrefs.getString("aiModel",provider.model)!!,personalPrefs.getString("aiApiKey","")!!)}
+    fun saveAiSettings(s:io.github.notebook.android.ai.AiSettings){check(personalPrefs.edit().putString("aiProvider",s.provider.name).putString("aiBaseUrl",s.baseUrl.trim()).putString("aiModel",s.model.trim()).putString("aiApiKey",s.apiKey.trim()).commit()){"AI 设置保存失败，请重试"}}
     /** Remote text-to-speech settings; the API key stays in this device's encrypted preferences. */
     fun ttsSettings():io.github.notebook.android.tts.TtsSettings{
-        val api=runCatching{io.github.notebook.android.tts.TtsApi.valueOf(prefs.getString("ttsApi","Qwen3Flash")!!)}.getOrDefault(io.github.notebook.android.tts.TtsApi.Qwen3Flash)
-        return io.github.notebook.android.tts.TtsSettings(api,prefs.getString("ttsEndpoint",api.defaultEndpoint)!!,prefs.getString("ttsApiKey","")!!,prefs.getString("ttsModel",api.defaultModel)!!,prefs.getString("ttsVoice",api.defaultVoice)!!,prefs.getString("ttsLanguage","Auto")!!,prefs.getString("ttsInstruction","")!!,prefs.getFloat("ttsSpeed",io.github.notebook.android.tts.TtsSettings.DEFAULT_SPEED).coerceIn(.5f,io.github.notebook.android.tts.TtsSettings.MAX_SPEED),prefs.getFloat("ttsUnitPrice",io.github.notebook.android.tts.TtsCost.DEFAULT_UNIT_PRICE),prefs.getFloat("ttsBalance",0f))
+        val api=runCatching{io.github.notebook.android.tts.TtsApi.valueOf(personalPrefs.getString("ttsApi","Qwen3Flash")!!)}.getOrDefault(io.github.notebook.android.tts.TtsApi.Qwen3Flash)
+        return io.github.notebook.android.tts.TtsSettings(api,personalPrefs.getString("ttsEndpoint",api.defaultEndpoint)!!,personalPrefs.getString("ttsApiKey","")!!,personalPrefs.getString("ttsModel",api.defaultModel)!!,personalPrefs.getString("ttsVoice",api.defaultVoice)!!,personalPrefs.getString("ttsLanguage","Auto")!!,personalPrefs.getString("ttsInstruction","")!!,personalPrefs.getFloat("ttsSpeed",io.github.notebook.android.tts.TtsSettings.DEFAULT_SPEED).coerceIn(.5f,io.github.notebook.android.tts.TtsSettings.MAX_SPEED),personalPrefs.getFloat("ttsUnitPrice",io.github.notebook.android.tts.TtsCost.DEFAULT_UNIT_PRICE),personalPrefs.getFloat("ttsBalance",0f))
     }
-    fun saveTtsSettings(s:io.github.notebook.android.tts.TtsSettings){check(prefs.edit().putString("ttsApi",s.api.name).putString("ttsEndpoint",s.endpoint.trim()).putString("ttsApiKey",s.apiKey.trim()).putString("ttsModel",s.model.trim()).putString("ttsVoice",s.voice.trim()).putString("ttsLanguage",s.language).putString("ttsInstruction",s.instruction.trim()).putFloat("ttsSpeed",s.speed.coerceIn(.5f,io.github.notebook.android.tts.TtsSettings.MAX_SPEED)).putFloat("ttsUnitPrice",s.unitPrice.coerceAtLeast(0f)).putFloat("ttsBalance",s.balance.coerceAtLeast(0f)).commit()){"朗读设置保存失败，请重试"}}
+    fun saveTtsSettings(s:io.github.notebook.android.tts.TtsSettings){check(personalPrefs.edit().putString("ttsApi",s.api.name).putString("ttsEndpoint",s.endpoint.trim()).putString("ttsApiKey",s.apiKey.trim()).putString("ttsModel",s.model.trim()).putString("ttsVoice",s.voice.trim()).putString("ttsLanguage",s.language).putString("ttsInstruction",s.instruction.trim()).putFloat("ttsSpeed",s.speed.coerceIn(.5f,io.github.notebook.android.tts.TtsSettings.MAX_SPEED)).putFloat("ttsUnitPrice",s.unitPrice.coerceAtLeast(0f)).putFloat("ttsBalance",s.balance.coerceAtLeast(0f)).commit()){"朗读设置保存失败，请重试"}}
     /** Characters the service has billed this phone since the balance was last set. */
-    fun ttsUsedChars():Long=prefs.getLong("ttsUsedChars",0L)
-    @Synchronized fun addTtsUsedChars(count:Long){prefs.edit().putLong("ttsUsedChars",ttsUsedChars()+count.coerceAtLeast(0)).apply()}
-    fun resetTtsUsage(){check(prefs.edit().putLong("ttsUsedChars",0L).commit()){"用量清零失败，请重试"}}
+    fun ttsUsedChars():Long=personalPrefs.getLong("ttsUsedChars",0L)
+    @Synchronized fun addTtsUsedChars(count:Long){personalPrefs.edit().putLong("ttsUsedChars",ttsUsedChars()+count.coerceAtLeast(0)).apply()}
+    fun resetTtsUsage(){check(personalPrefs.edit().putLong("ttsUsedChars",0L).commit()){"用量清零失败，请重试"}}
     fun webdavSettings()=WebdavSettings(prefs.getString("webdavBaseUrl","https://dav.jianguoyun.com/dav/")!!,prefs.getString("webdavUser","")!!,prefs.getString("webdavAppPassword","")!!,prefs.getString("webdavPath","notebook_backup")!!,prefs.getString("webdavSyncPassword","")!!,WebdavV5RolloutMode.fromWire(prefs.getString("webdavV5Mode","off")))
     fun saveWebdavSettings(s:WebdavSettings){check(prefs.edit().putString("syncBackend",SyncBackend.WEBDAV.name).putString("webdavBaseUrl",s.baseUrl.trim()).putString("webdavUser",s.username.trim()).putString("webdavAppPassword",s.appPassword).putString("webdavPath",s.remotePath.trim()).putString("webdavSyncPassword",s.syncPassword).putString("webdavV5Mode",s.v5Mode.wireName).commit()){ "同步配置保存失败，请重试" }}
     suspend fun testWebdav(settings: WebdavSettings = webdavSettings()):WebdavTestResult=webdavSync.test(settings)
@@ -294,6 +315,7 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
                 if(webdavSync.lastPushSkipped.isNotEmpty())add("${webdavSync.lastPushSkipped.size} 个项目的本地附件缺失或损坏，已跳过并保留待传")
                 val issues=webdavSync.issues(webdavSettings())
                 if(issues.quarantined.isNotEmpty())add("${issues.quarantined.size} 条云端记录暂时无法应用，详见同步状态")
+                if(issues.v5Warnings > 0)add("v5 校验有 ${issues.v5Warnings} 条提示，请查看同步状态")
                 if(issues.blocked.isNotEmpty())add("${issues.blocked.size} 台设备的云端日志异常，详见同步状态")
             }
         }
@@ -307,7 +329,7 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
     internal suspend fun syncIssues():WebdavSyncIssues=withContext(Dispatchers.IO){webdavSync.issues(webdavSettings())}
     internal fun ownDeviceId():String=webdavDeviceId(prefs)
     /** Repair: keep a copy of this device's damaged journal, remove it and queue everything for publication again. */
-    internal suspend fun rebuildOwnJournal():RebuildOutcome=syncMutex.withLock{webdavSync.rebuildOwnJournal(webdavSettings())}
+    internal suspend fun rebuildOwnJournal():RebuildOutcome=syncMutex.withLock{check(onlineLibrary() && !restorePaused.value);webdavSync.rebuildOwnJournal(webdavSettings())}
     /** Try the set-aside records again; returns how many remain. */
     suspend fun retrySyncIssues():Int=syncMutex.withLock{webdavSync.retryQuarantine(webdavSettings())}
     /** Drop the set-aside records for good (the user confirmed). */
@@ -358,7 +380,8 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
     fun setSyncBackend(backend:SyncBackend){prefs.edit().putString("syncBackend",backend.name).apply()}
     /** Outbox workspace key for the current non-SSH backend. */
     private fun syncWorkspaceId()=if(syncBackend()==SyncBackend.WEBDAV)WebdavJournalProtocol.DEFAULT_WORKSPACE_ID else apiSettings().workspaceId
-    fun hasRemoteConfiguration()=when(syncBackend()){SyncBackend.API->apiSettings().let{it.baseUrl.isNotBlank()&&it.token.isNotBlank()};SyncBackend.WEBDAV->webdavSettings().let{it.username.isNotBlank()&&it.appPassword.isNotBlank()&&it.baseUrl.isNotBlank()};SyncBackend.SSH->settings().let{it.host.isNotBlank()&&it.username.isNotBlank()&&it.path.isNotBlank()}}
+    fun isOfflineArchive() = !onlineLibrary()
+    fun hasRemoteConfiguration()=onlineLibrary() && !restorePaused.value && when(syncBackend()){SyncBackend.API->apiSettings().let{it.baseUrl.isNotBlank()&&it.token.isNotBlank()};SyncBackend.WEBDAV->webdavSettings().let{it.username.isNotBlank()&&it.appPassword.isNotBlank()&&it.baseUrl.isNotBlank()};SyncBackend.SSH->settings().let{it.host.isNotBlank()&&it.username.isNotBlank()&&it.path.isNotBlank()}}
     fun trustHostKey(fingerprint:String){saveSettings(settings().copy(fingerprint=fingerprint))}
     // Cached: called for every note on every recomposition (list rows, editor titles).
     fun isEncrypted(note:NoteEntity)=privacy.snapshot().isPrivate(note.id)
@@ -511,6 +534,7 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
         // editable, but the newer structural timestamp owns the tree position.
         val structuralDraft=if(current!=null&&current.treeUpdatedAt>draft.treeUpdatedAt)draft.copy(folderId=current.folderId,folderName=current.folderName,parentPageId=current.parentPageId,sortOrder=current.sortOrder,treeUpdatedAt=current.treeUpdatedAt)else draft
         if(current!=null&&sameEditableContent(current,structuralDraft)){dao.deleteDraft(draft.id);return@withLock current}
+        if (current == null && structuralDraft.folderId == CAPTURE_SECTION_ID) ensureCaptureSection()
         val base=current?:draft;val saved=base.copy(title=draft.title,body=draft.body,previewText=previewText(draft.body),folderId=structuralDraft.folderId,folderName=structuralDraft.folderName,icon=draft.icon,parentPageId=structuralDraft.parentPageId,sortOrder=structuralDraft.sortOrder,treeUpdatedAt=structuralDraft.treeUpdatedAt,reminderAt=draft.reminderAt,recurrence=draft.recurrence,tagIds=draft.tagIds,deletedAt=draft.deletedAt,itemType=draft.itemType,dueAt=draft.dueAt,completedAt=draft.completedAt,important=draft.important,viewMode=draft.viewMode,updatedAt=System.currentTimeMillis(),version=(current?.version?:draft.version)+1,dirty=true)
         if(current==null)dao.put(saved)else dao.updateEditable(saved.editableUpdate());indexReferences(saved);if(current==null||current.title!=saved.title)reindexTitleLinksAsync();dao.deleteDraft(draft.id);if(syncBackend()==SyncBackend.WEBDAV||(syncBackend()==SyncBackend.API&&!isEncrypted(saved))){val workspace=syncWorkspaceId();apiSync.queueNote(workspace,saved);val oldTags=current?.tagIds?.split(',')?.filter(String::isNotBlank)?.toSet().orEmpty();val newTags=saved.tagIds.split(',').filter(String::isNotBlank).toSet();(oldTags-newTags).forEach{apiSync.queueDelete(workspace,"page_tag","${saved.id}:$it")}};if(saved.deletedAt!=null||saved.completedAt!=null||saved.reminderAt==null)Reminders.cancel(appContext,saved.id)else Reminders.schedule(appContext,saved.id,saved.title,saved.reminderAt,saved.recurrence);requestSyncIfConfigured();saved
     }
@@ -824,6 +848,38 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
         ImportReport(imported,skipped)
     }
 
+    // Materialize only on first save, under saveMutex. Cancelling a blank
+    // capture must not create an empty notebook or send any sync records.
+    private suspend fun ensureCaptureSection() {
+        val existing = dao.getFolder(CAPTURE_SECTION_ID)
+        if (existing != null) {
+            check(existing.type == "noteFolder" && existing.notebookId == PENDING_NOTEBOOK_ID) {
+                "随手记目录已移动或锁定，请选择其他笔记库"
+            }
+            return
+        }
+        val workspace = syncWorkspaceId()
+        val now = System.currentTimeMillis()
+        if (dao.apiNotebooks().none { it.id == PENDING_NOTEBOOK_ID && it.deletedAt == null }) {
+            val notebook = io.github.notebook.android.data.ApiNotebookEntity(
+                PENDING_NOTEBOOK_ID, workspace, INBOX_NAME, "📥", sortOrder = -1, createdAt = now, updatedAt = now,
+            )
+            if (syncBackend() != SyncBackend.SSH) apiSync.enqueue(workspace, "notebook", notebook.id, "upsert", JsonObject().apply {
+                addProperty("id", notebook.id)
+                addProperty("workspaceId", workspace)
+                addProperty("name", notebook.name)
+                addProperty("emoji", notebook.emoji)
+                addProperty("sortOrder", notebook.sortOrder)
+                addProperty("createdAt", iso(now))
+                addProperty("updatedAt", iso(now))
+            })
+            dao.putApiNotebook(notebook)
+        }
+        val section = FolderEntity(CAPTURE_SECTION_ID, INBOX_NAME, type = "noteFolder", notebookId = PENDING_NOTEBOOK_ID)
+        if (syncBackend() != SyncBackend.SSH) apiSync.queueFolder(workspace, section)
+        dao.putFolder(section)
+    }
+
     /** The "待处理" library that collects files opened or shared into Notebook; created on first use. */
     suspend fun inboxFolder():FolderEntity=withContext(Dispatchers.IO){
         dao.allFolders().firstOrNull{it.name==INBOX_NAME&&it.type=="noteFolder"}?:run{saveFolder(INBOX_NAME);dao.allFolders().first{it.name==INBOX_NAME&&it.type=="noteFolder"}}
@@ -872,6 +928,22 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
         prefs.edit().putString("privateKeyPath", path).putString("privateKeyPassphrase", passphrase).apply()
     }
 
+    // Hold the same lock used by foreground and WorkManager sync. A worker
+    // queued for the old library will recheck its identity after the switch.
+    internal suspend fun <T> withLibraryPaused(block: suspend () -> T): T = syncMutex.withLock {
+        flushAll()
+        block()
+    }
+
+    internal suspend fun prepareFromDesktop(code: ParsedQrConfig.Restore, onProgress: (String) -> Unit) {
+        check(libraryId.isNotEmpty())
+        webdavSync.downloadDesktop(code.settings, code.expected, onProgress)
+        saveWebdavSettings(code.settings)
+        val now = System.currentTimeMillis()
+        check(prefs.edit().putBoolean("desktopManaged", true).putLong("lastSyncSuccessAt", now).commit())
+        _lastSyncSuccess.value = now
+    }
+
     suspend fun sync(onProgress:(String)->Unit={}){
         val operationId=DiagnosticLogger.operationId()
         val startedAt=System.currentTimeMillis()
@@ -897,6 +969,8 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
     private suspend fun performSync(onProgress:(String)->Unit):Unit {
         onProgress("正在等待其他同步任务…")
         syncMutex.withLock{withContext(Dispatchers.IO){
+        check(onlineLibrary()) { "旧笔记库已暂停同步，请切回当前库" }
+        check(!restorePaused.value) { "正在等待电脑重同步，已暂停本机同步" }
         onProgress("正在保存本地更改…")
         flushAll()
         queueDirtyReadingPositions()
@@ -1373,8 +1447,7 @@ class SyncRepository(context:Context, private val dao:NotebookDao,preferences:an
     }
     // Never delete encrypted settings automatically. A transient Keystore or
     // device-unlock failure must not erase credentials, cursors or privacy maps.
-    private fun encryptedPrefs(context:Context)=createEncryptedPrefs(context)
-    private fun createEncryptedPrefs(context:Context)=EncryptedSharedPreferences.create(context,"ssh",MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM)
+    private fun createEncryptedPrefs(context: Context, id: String) = EncryptedSharedPreferences.create(context, if (id.isEmpty()) "ssh" else "ssh-$id",MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM)
 }
 
 internal fun resolveRemoteRepositoryPath(configuredPath:String,home:String):String{

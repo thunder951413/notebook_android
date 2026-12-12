@@ -126,7 +126,7 @@ class WebdavClient(
     }
 
     private fun Response.requireStatus(context: String) {
-        if (!isSuccessful && code !in setOf(405, 409)) throw fail(this, context)
+        if (!isSuccessful) throw fail(this, context)
     }
 
     /** MKCOL every path segment; 坚果云 rejects nested MKCOL (409) when the parent is missing. */
@@ -135,7 +135,7 @@ class WebdavClient(
         for (segment in path.split('/').filter(String::isNotBlank)) {
             current = if (current.isEmpty()) segment else "$current/$segment"
             if (current in ensuredDirectories) continue
-            request("MKCOL", current).use { it.requireStatus("创建远端目录 $current 失败") }
+            request("MKCOL", current).use { if (it.code != 405) it.requireStatus("创建远端目录 $current 失败") }
             ensuredDirectories.add(current)
         }
     }
@@ -170,28 +170,30 @@ class WebdavClient(
 
     private fun remoteObjectExists(hash: String, expectedSize: Long): Boolean {
         val path = objectPath(hash)
-        request("HEAD", path).use { response ->
-            when {
-                response.code == 404 -> return false
-                response.code == 405 -> {
-                    val existing = getBytes(path) ?: return false
-                    return expectedSize > 0L &&
-                        existing.size.toLong() == expectedSize &&
-                        WebdavJournalProtocol.sha256(existing).equals(hash, ignoreCase = true)
-                }
-                response.isSuccessful -> {
-                    if (expectedSize <= 0L) return false
-                    val remoteLength = response.header("Content-Length")?.trim()?.toLongOrNull()
-                    return if (remoteLength != null) remoteLength > 0L && remoteLength == expectedSize else true
-                }
-                else -> throw fail(response, "检查对象 $hash 失败")
+        request("GET", path).use { response ->
+            if (response.code == 404) return false
+            response.requireStatus("检查对象 $hash 失败")
+            val body = response.body ?: throw IOException("对象响应为空")
+            if (body.contentLength() >= 0 && body.contentLength() != expectedSize) return false
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val stream = body.byteStream()
+            val buffer = ByteArray(65536)
+            var total = 0L
+            while (true) {
+                val n = stream.read(buffer)
+                if (n < 0) break
+                total += n
+                if (total > expectedSize) return false
+                digest.update(buffer, 0, n)
             }
+            return total == expectedSize && digest.digest().joinToString("") { "%02x".format(it) }.equals(hash, true)
         }
     }
 
     fun putObject(hash: String, bytes: ByteArray) {
         WebdavJournalProtocol.requireHash(hash)
         if (hash in knownObjects) return
+        require(WebdavJournalProtocol.sha256(bytes).equals(hash, true)) { "本地对象 SHA-256 校验失败" }
         if (remoteObjectExists(hash, bytes.size.toLong())) {
             knownObjects.add(hash)
             return
@@ -205,6 +207,7 @@ class WebdavClient(
     fun putObject(hash: String, file: File) {
         WebdavJournalProtocol.requireHash(hash)
         if (hash in knownObjects) return
+        require(file.inputStream().use { WebdavJournalProtocol.sha256(it) }.equals(hash, true)) { "本地对象 SHA-256 校验失败" }
         if (remoteObjectExists(hash, file.length())) {
             knownObjects.add(hash)
             return

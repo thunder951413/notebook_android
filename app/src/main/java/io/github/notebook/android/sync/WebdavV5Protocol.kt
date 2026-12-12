@@ -241,17 +241,41 @@ internal object WebdavV5Protocol {
         return if (cleanRel.startsWith("$cleanRoot/")) cleanRel else "$cleanRoot/$cleanRel"
     }
 
+    private fun jsonString(value: String) = value.split('\u2028', '\u2029').let { parts ->
+        if (parts.size == 1) rawGson.toJson(value)
+        else buildString {
+            append('"')
+            var offset = 0
+            for (part in parts) {
+                append(rawGson.toJson(part).drop(1).dropLast(1))
+                offset += part.length
+                if (offset < value.length) append(value[offset++])
+            }
+            append('"')
+        }
+    }
+
     /** Deterministic key-sorted JSON serialization matching Rust `canonical_json_v5` and TS `canonicalJsonV5`. */
-    fun canonicalJson(element: JsonElement?): String {
+    fun canonicalJson(element: JsonElement?, legacy: Boolean = false): String {
         if (element == null || element.isJsonNull) return "null"
-        if (element.isJsonPrimitive) return rawGson.toJson(element)
+        if (element.isJsonPrimitive) {
+            if (legacy) return rawGson.toJson(element)
+            if (element.asJsonPrimitive.isNumber) {
+                val text = element.asString
+                if (INTEGER_TEXT.matches(text)) return text
+                val number = element.asDouble
+                require(number.isFinite()) { "v5 数值超出范围" }
+                return java.math.BigDecimal.valueOf(number).stripTrailingZeros().toPlainString()
+            }
+            return if (element.asJsonPrimitive.isString) jsonString(element.asString) else rawGson.toJson(element)
+        }
         if (element.isJsonArray) {
-            return element.asJsonArray.joinToString(",", prefix = "[", postfix = "]") { canonicalJson(it) }
+            return element.asJsonArray.joinToString(",", prefix = "[", postfix = "]") { canonicalJson(it, legacy) }
         }
         val obj = element.asJsonObject
         val sortedKeys = obj.keySet().sorted()
         return sortedKeys.joinToString(",", prefix = "{", postfix = "}") { key ->
-            "${rawGson.toJson(key)}:${canonicalJson(obj.get(key))}"
+            "${if (legacy) rawGson.toJson(key) else jsonString(key)}:${canonicalJson(obj.get(key), legacy)}"
         }
     }
 
@@ -264,6 +288,7 @@ internal object WebdavV5Protocol {
         parent: ParentRefV5?,
         payload: JsonObject,
         objectHash: String?,
+        legacy: Boolean = false,
     ): String {
         val parentElement: JsonElement = if (parent != null) {
             JsonObject().apply {
@@ -285,7 +310,7 @@ internal object WebdavV5Protocol {
             add("payload", payload)
             addProperty("type", type)
         }
-        return WebdavJournalProtocol.sha256(canonicalJson(normalized).toByteArray(StandardCharsets.UTF_8))
+        return WebdavJournalProtocol.sha256(canonicalJson(normalized, legacy).toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun JsonElement?.nonNegativeLong(): Long? =
@@ -487,7 +512,7 @@ internal object WebdavV5Protocol {
                 hash
             }
             val computed = computeEntryHash(operationId, deviceId, type, id, op, parent, payload, objectHash)
-            require(entryHash == computed) { "v5 分段记录 entryHash 校验不匹配" }
+            require(entryHash == computed || entryHash == computeEntryHash(operationId, deviceId, type, id, op, parent, payload, objectHash, legacy = true)) { "v5 分段记录 entryHash 校验不匹配" }
             entries.add(
                 SegmentEntryV5(
                     seq = seq,
@@ -703,6 +728,7 @@ internal object WebdavV5Protocol {
         val lastSeq = built.last().seq
         val jsonlText = built.joinToString("\n", postfix = "\n") { serializeSegmentEntry(it) }
         val utf8Bytes = jsonlText.toByteArray(StandardCharsets.UTF_8)
+        require(utf8Bytes.size <= MAX_SEGMENT_BYTES) { "v5 分段超过上限" }
         val sha256 = WebdavJournalProtocol.sha256(utf8Bytes)
         val segRef = SegmentRefV5(
             firstSeq = firstSeq,
@@ -770,7 +796,9 @@ internal object WebdavV5Protocol {
                 .thenBy { it.id },
         )
         val jsonl = merged.joinToString("\n", postfix = "\n") { serializeSegmentEntry(it) }
+        require(jsonl.toByteArray(StandardCharsets.UTF_8).size <= MAX_SNAPSHOT_UNCOMPRESSED_BYTES) { "v5 快照解压后超过上限" }
         val compressed = encodeSnapshotGzip(jsonl)
+        require(compressed.size <= MAX_SNAPSHOT_COMPRESSED_BYTES) { "v5 快照压缩后超过上限" }
         val sha256 = WebdavJournalProtocol.sha256(compressed)
         val snapRef = SnapshotRefV5(
             lastSeq = lastSeq,
@@ -889,7 +917,6 @@ internal object WebdavV5Protocol {
     }
 
     internal fun enforceWriteGate(store: WebdavV5RemoteStore, mode: WebdavV5RolloutMode) {
-        if (mode == WebdavV5RolloutMode.OFF) return
         val manifest = readProtocolManifestIfPresent(store) ?: return
         if (!canClientWriteRepository(manifest, mode.supportsV5Write)) {
             throw IOException(
@@ -977,6 +1004,9 @@ internal object WebdavV5Protocol {
      * Publishes an immutable v5 segment (and optional compacted `.jsonl.gz` snapshot)
      * followed by `devices/<device>/head.json` as the single atomic commit point (§5).
      */
+    private data class ParentIndex(val head: DeviceHeadV5, val parents: Map<String, ParentRefV5>)
+    @Volatile private var recentIndex: ParentIndex? = null
+
     internal fun publishDualWriteSegment(
         store: WebdavV5RemoteStore,
         deviceId: String,
@@ -988,14 +1018,18 @@ internal object WebdavV5Protocol {
         val generation = existingHead?.generation ?: 1L
 
         val entityHeads = LinkedHashMap<String, ParentRefV5>()
+        var verified: List<SegmentEntryV5>? = null
         if (existingHead != null) {
-            runCatching { loadAllEntriesForCompaction(store, existingHead) }.getOrNull()?.forEach { entry ->
-                entityHeads["${entry.type}:${entry.id}"] = ParentRefV5(
-                    deviceId = entry.deviceId,
-                    seq = entry.seq,
-                    segment = null,
-                    entryHash = entry.entryHash,
-                )
+            val cached = recentIndex?.takeIf { it.head == existingHead }
+            if (cached != null) {
+                entityHeads.putAll(cached.parents)
+            } else {
+                verified = loadAllEntriesForCompaction(store, existingHead)
+                for (entry in verified) {
+                    entityHeads["${entry.type}:${entry.id}"] = ParentRefV5(
+                        deviceId = entry.deviceId, seq = entry.seq, segment = null, entryHash = entry.entryHash,
+                    )
+                }
             }
         }
 
@@ -1041,7 +1075,7 @@ internal object WebdavV5Protocol {
         if (shouldCreateSnapshot(candidateHead)) {
             val allEntries = buildList {
                 if (existingHead != null && !overlapsPrior) {
-                    addAll(runCatching { loadAllEntriesForCompaction(store, existingHead) }.getOrDefault(emptyList()))
+                    addAll(verified ?: loadAllEntriesForCompaction(store, existingHead))
                 }
                 addAll(effectiveEntries)
             }
@@ -1051,7 +1085,13 @@ internal object WebdavV5Protocol {
             }
         }
 
-        store.putBytesWithParent(headPath, serializeDeviceHead(candidateHead).toByteArray(StandardCharsets.UTF_8))
+        val headBytes = serializeDeviceHead(candidateHead).toByteArray(StandardCharsets.UTF_8)
+        require(headBytes.size <= MAX_HEAD_BYTES) { "v5 设备头超过上限" }
+        store.putBytesWithParent(headPath, headBytes)
+
+        // Never substitute cached rows for verified snapshot input.
+        recentIndex = if (!overlapsPrior && candidateHead.segments.isNotEmpty() && entityHeads.size <= 50_000)
+            ParentIndex(candidateHead, entityHeads.toMap()) else null
 
         if (readProtocolManifestIfPresent(store) == null) {
             val manifest = ProtocolManifestV5(
@@ -1137,7 +1177,7 @@ internal object WebdavV5Protocol {
             if (peerFailed) continue
 
             for (segment in plan.downloadSegments) {
-                val path = runCatching { resolveRefPath(root, segment.path) }.getOrElse {
+                val path = try { resolveRefPath(root, segment.path) } catch (e: Exception) {
                     peerFailed = true
                     break
                 }

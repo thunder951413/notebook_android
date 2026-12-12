@@ -66,6 +66,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import io.github.notebook.android.reminder.Reminders
+import io.github.notebook.android.sync.CAPTURE_SECTION_ID
+import io.github.notebook.android.sync.INBOX_NAME
 import io.github.notebook.android.sync.SyncRepository
 import io.github.notebook.android.sync.NoteSaveState
 import io.github.notebook.android.sync.NoteRevisionSummary
@@ -105,7 +107,7 @@ import io.github.notebook.android.tts.TtsText
 import io.github.notebook.android.tts.installSpeakMenu
 
 class MainActivity : ComponentActivity() {
-    private lateinit var repository:SyncRepository
+    private val repository get() = (application as NotebookApp).repository
     private val notificationTarget=mutableStateOf<String?>(null)
     private val incomingShare=mutableStateOf<IncomingShare?>(null)
     private val ttsOpenTarget=mutableStateOf<String?>(null)
@@ -115,13 +117,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(state)
         Reminders.createChannel(this)
         io.github.notebook.android.ui.Appearance.load(this)
-        repository = (application as NotebookApp).repository
+        val libraries = (application as NotebookApp).libraries
         notificationTarget.value=noteIdFromIntent(intent)
         if(intent?.getBooleanExtra(VoiceRecorder.EXTRA_EXPAND_VOICE_OVERLAY,false)==true)VoiceRecorder.setExpanded(true)
         if(state==null)incomingShare.value=incomingShareFromIntent(intent)
         setContent { NotebookTheme { Box(Modifier.fillMaxSize()){
+            val library by libraries.current.collectAsState()
+            key(library.id) {
             NotebookScreen(
-                repo=repository,
+                repo=library.repository,
                 notificationNoteId=notificationTarget.value,
                 onNotificationConsumed={notificationTarget.value=null},
                 incoming=incomingShare.value,
@@ -132,6 +136,7 @@ class MainActivity : ComponentActivity() {
                 onVoiceOpenHandled={voiceOpenTarget.value=null},
                 onActiveNoteChanged={activeNoteTracker.value=it},
             )
+            }
             TtsMiniPlayer(onOpenNote={ttsOpenTarget.value=it},onSpeedChosen={repository.saveTtsSettings(repository.ttsSettings().copy(speed=it))})
             VoiceRecordingOverlay(currentOpenNoteId=activeNoteTracker.value,onOpenNote={voiceOpenTarget.value=it})
         } } }
@@ -247,6 +252,7 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
         if(documentStack.isEmpty()){editing=null;activeDocumentId=null;startInEditMode=false}
         else {val previous=documentStack.removeAt(documentStack.lastIndex);scope.launch{val note=repo.loadNote(previous.first);editing=note?.takeIf{!repo.isEncrypted(it)||encryptedUnlocked};startInEditMode=previous.second}}
     }
+    var syncOverview by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable{mutableStateOf(false)};var syncNowRequest by rememberSaveable{mutableStateOf(false)}; var status by remember{mutableStateOf<String?>(null)}
     var syncing by remember{mutableStateOf(false)};var changedKey by remember{mutableStateOf<HostKeyChangedException?>(null)};var newKey by remember{mutableStateOf<HostKeyConfirmationRequiredException?>(null)}
     var showAllFolders by remember{mutableStateOf(false)};var showAllTags by remember{mutableStateOf(false)}
@@ -335,12 +341,12 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
     }
     // "打开笔记" in the floating read-aloud player: leave whatever screen is up and show the note being read.
     LaunchedEffect(ttsOpenNoteId){ttsOpenNoteId?.let{id->
-        showAi=false;showSettings=false;syncNowRequest=false;manage=null
+        showAi=false;showSettings=false;syncNowRequest=false;syncOverview=false;manage=null
         if(editing?.id!=id)openNote(id)
         onTtsOpenHandled()
     }}
     LaunchedEffect(voiceOpenNoteId){voiceOpenNoteId?.let{id->
-        showAi=false;showSettings=false;syncNowRequest=false;manage=null
+        showAi=false;showSettings=false;syncNowRequest=false;syncOverview=false;manage=null
         if(editing?.id!=id)openNote(id)
         onVoiceOpenHandled()
     }}
@@ -407,7 +413,8 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
         SettingsFlow(
             repo = repo,
             startWithSync = syncNowRequest,
-            onBack = { showSettings = false; syncNowRequest = false },
+            startAtOverview = syncOverview || syncNowRequest,
+            onBack = { showSettings = false; syncNowRequest = false; syncOverview = false },
             manage = { kind, back -> ManagementScreen(kind, repo, folders, tags, back) },
         )
         return
@@ -491,6 +498,19 @@ internal fun swipeDeleteTargetOffset(offsetPx:Float,actionWidthPx:Float,velocity
                 val draft=newItemDraft(destination,folder,folderId,tagId,endOfToday)
                 if(folder?.type=="encryptedFolder")repo.markEncrypted(draft.id,folder.id)
                 repo.markUnsaved(draft.id);cardOrigin=null;startInEditMode=true;editing=draft
+            },onQuickWrite={
+                val draft = newItemDraft(Destination.All, null, CAPTURE_SECTION_ID, null, endOfToday)
+                    .copy(folderName = INBOX_NAME)
+                repo.markUnsaved(draft.id)
+                cardOrigin = null
+                startInEditMode = true
+                editing = draft
+            },onSyncOverview={syncOverview=true;showSettings=true},onQuickTodo={
+                val draft = newItemDraft(Destination.Todos, null, null, null, endOfToday)
+                repo.markUnsaved(draft.id)
+                cardOrigin = null
+                startInEditMode = true
+                editing = draft
             },onSelect={d,f,t->select(d,f,t)},onNavigation={scope.launch{drawer.open()}},onSettings={showSettings=true},onSync={syncNowRequest=true;showSettings=true},
             onImport={textImporter.launch(io.github.notebook.android.data.TextImport.MIME_TYPES)},onVoiceNote={launchHomeVoiceNote()},onAiAssistant={aiNoteId=null;showAi=true},onStatus={status=it},onCardBounds={cardOrigin=it},
             encryptedUnlocked=encryptedUnlocked,onCreateChild={id->cardOrigin=null;scope.launch{repo.loadNote(id)?.let{createChild(it)}}},onHierarchyOpen={cardOrigin=null;openNote(it)},

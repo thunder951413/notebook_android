@@ -15,7 +15,12 @@ on:
 permissions:
   contents: write
 jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/android-ci.yml
   release:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -57,6 +62,7 @@ jobs:
           VERSION_NAME="${VERSION_NAME#v}"
           if ! [[ "$VERSION_NAME" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then echo "Invalid version: $VERSION_NAME" >&2; exit 1; fi
           export VERSION_NAME
+          echo "TAG_NAME=android-v$VERSION_NAME" >> "$GITHUB_ENV"
           # Derived from the version so every newer release installs over any
           # older build (CI or local): 0.5.2 -> 1000502. Must stay above the
           # previous run-number scheme (10000 + run).
@@ -83,11 +89,19 @@ jobs:
           test -s notebook-android.apk
           test -s notebook-android.apk.sha256
           sha256sum -c notebook-android.apk.sha256
+      - name: Refuse to replace a published release
+        if: github.event_name == 'push' || inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG_NAME" --json isDraft --jq .isDraft > draft-status; then
+            test "$(cat draft-status)" = true
+          fi
       - name: Stage GitHub Release draft
         if: github.event_name == 'push' || inputs.publish_release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('android-v{0}', inputs.version) }}
+          tag_name: ${{ env.TAG_NAME }}
           target_commitish: ${{ github.sha }}
           name: Notebook Android ${{ inputs.version || github.ref_name }}
           draft: true
@@ -100,9 +114,10 @@ jobs:
         if: github.event_name == 'push' || inputs.publish_release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('android-v{0}', inputs.version) }}
         run: |
-          ASSETS=$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          echo "$ASSETS" | grep -qx 'notebook-android.apk'
-          echo "$ASSETS" | grep -qx 'notebook-android.apk.sha256'
+          test "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" = true
+          gh release download "$TAG_NAME" --dir staged --pattern notebook-android.apk --pattern notebook-android.apk.sha256
+          cmp notebook-android.apk.sha256 staged/notebook-android.apk.sha256
+          (cd staged && sha256sum -c notebook-android.apk.sha256)
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose staged/notebook-android.apk
           gh release edit "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

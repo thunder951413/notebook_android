@@ -342,8 +342,8 @@ internal data class RebuildOutcome(val backup: String?, val floorSeq: Long, val 
 internal const val OWN_JOURNAL_DAMAGED_MESSAGE = "本机在云端的同步日志已损坏，暂时无法上传。请在 同步设置 → 同步状态与修复 中选择“重建本机日志”。"
 
 /** What still needs attention after a sync that otherwise succeeded. */
-internal data class WebdavSyncIssues(val quarantined: List<QuarantinedRecord>, val blocked: List<WebdavBlockedDevice>) {
-    val isEmpty get() = quarantined.isEmpty() && blocked.isEmpty()
+internal data class WebdavSyncIssues(val quarantined: List<QuarantinedRecord>, val blocked: List<WebdavBlockedDevice>, val v5Warnings: Int = 0) {
+    val isEmpty get() = quarantined.isEmpty() && blocked.isEmpty() && v5Warnings == 0
 }
 
 /** A concurrent edit settled during the last sync: local kept, remote body copied when different. */
@@ -356,6 +356,7 @@ class WebdavSyncClient(
     private val api: ApiSyncClient,
     private val allowInsecureHttp: Boolean = BuildConfig.DEBUG,
     private val privacy: PrivateNoteIndex = PrivateNoteIndex(prefs),
+    private val attachmentRoot: String = "next",
 ) {
     private val gson = GsonBuilder().disableHtmlEscaping().create()
     /** Entities that conflicted during the latest pull stay queued for the user. */
@@ -371,6 +372,7 @@ class WebdavSyncClient(
         private set
     private val resolved = mutableListOf<ResolvedWebdavConflict>()
     /** Devices whose journal could not be trusted in the latest [sync]. */
+    @Volatile private var v5WarningCount = 0
     @Volatile internal var lastBlocked: List<WebdavBlockedDevice> = emptyList()
         private set
     /** Outgoing outbox items skipped in the latest [sync] due to isolated local/attachment issues. */
@@ -438,6 +440,39 @@ class WebdavSyncClient(
         WebdavV5Protocol.inspectRepository(client(settings).asV5RemoteStore(), settings.v5Mode)
     }
 
+    /** Restore only into a fresh database. Never create folders, seed, push or repair here. */
+    internal suspend fun downloadDesktop(
+        settings: WebdavSettings,
+        expected: DesktopInventory,
+        onProgress: (String) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        validate(settings)
+        require(settings.v5Mode == WebdavV5RolloutMode.OFF)
+        require(expected.pages > 0 || expected.tasks > 0)
+        check(dao.allNoteIds().isEmpty() && knownSeqs(settings).isEmpty() &&
+            dao.apiOutboxCount(WebdavJournalProtocol.DEFAULT_WORKSPACE_ID) == 0)
+        activeSettings = settings
+        privacyCipher = WebdavPrivacyCipher(settings.syncPassword)
+        val remote = client(settings)
+        onProgress("正在读取电脑已同步的笔记和附件…")
+        WebdavV5Protocol.enforceWriteGate(remote.asV5RemoteStore(), settings.v5Mode)
+        val devices = pull(settings, remote, RemoteTransferLimits.Budget(), restoring = true)
+        check(devices.isNotEmpty()) { "云端没有可用的电脑记录，请先在电脑上同步" }
+        check(issues(settings).isEmpty && conflictKeys.isEmpty() && resolved.isEmpty()) {
+            "云端存在未能读取的内容或冲突，请在电脑核对同步状态和隐私密钥"
+        }
+        check(dao.apiOutboxCount(WebdavJournalProtocol.DEFAULT_WORKSPACE_ID) == 0) {
+            "下载时产生了待上传内容，已停止切换"
+        }
+        onProgress("正在与电脑核对正文、待办、标签和附件…")
+        val actual = readDesktopInventory(dao, privacy)
+        check(actual == expected) {
+            "云端内容与电脑不一致。请先在电脑完成同步，再生成新的重同步码"
+        }
+        // The verified private rows came from this repository. Do not seed them back.
+        if (settings.syncPassword.isNotEmpty()) check(prefs.edit().putBoolean(privateSeedKey(settings), true).commit())
+    }
+
     suspend fun sync(settings: WebdavSettings, onProgress: (String) -> Unit = {}) {
         validate(settings)
         withContext(Dispatchers.IO) {
@@ -468,6 +503,9 @@ class WebdavSyncClient(
             if (lastBlocked.any { it.deviceId == ownId && it.code != WebdavBlockCode.JOURNAL_MISSING }) throw IllegalStateException(OWN_JOURNAL_DAMAGED_MESSAGE)
             val ownSeq = knownSeqs(settings)[ownId] ?: 0L
             if (deviceIds.isEmpty() || (ownId !in deviceIds && ownSeq > 0)) {
+                check(!prefs.getBoolean("desktopManaged", false)) {
+                    "云端目录或手机日志缺失。为保护电脑笔记，已停止自动上传，请先在电脑核对同步目录"
+                }
                 // Empty folder, or this device's journal was deleted remotely:
                 // other devices (and new installs) would never see existing
                 // notes again. Publish the full library; sequence numbers
@@ -512,6 +550,7 @@ class WebdavSyncClient(
         validate(settings)
         val client = client(settings)
         val ownId = webdavDeviceId(prefs)
+        WebdavV5Protocol.enforceWriteGate(client.asV5RemoteStore(), settings.v5Mode)
         val journalPath = client.journalPath(ownId)
         val headPath = client.journalHeadPath(ownId)
         val journal = client.getBytes(journalPath, WebdavJournalProtocol.MAX_LOG_BYTES)
@@ -570,8 +609,8 @@ class WebdavSyncClient(
         }
     }
 
-    private suspend fun pull(settings: WebdavSettings, client: WebdavClient, budget: RemoteTransferLimits.Budget): List<String> {
-        client.ensureDirectory("${settings.remotePath.trim()}/journal")
+    private suspend fun pull(settings: WebdavSettings, client: WebdavClient, budget: RemoteTransferLimits.Budget, restoring: Boolean = false): List<String> {
+        if (!restoring) client.ensureDirectory("${settings.remotePath.trim()}/journal")
         val listing = client.listJournal()
         val deviceIds = WebdavProtocolRules.pullOrder(listing.deviceIds, { it }, { 0L })
         val headOnlySet = listing.headOnlyDeviceIds.toHashSet()
@@ -683,6 +722,7 @@ class WebdavSyncClient(
             })
         }
         val discoveredDeviceIds = deviceIds.toMutableList()
+        v5WarningCount = 0
         if (settings.v5Mode.readsV5) {
             val v4MaxSeqs = HashMap<String, Long>()
             for (dev in candidateIds) {
@@ -690,6 +730,7 @@ class WebdavSyncClient(
                 v4MaxSeqs[dev] = maxOf(seqs[dev] ?: 0L, maxPulled)
             }
             val v5Pulled = WebdavV5Protocol.pullV5Peers(client.asV5RemoteStore(), seqs, v4MaxSeqs)
+            v5WarningCount = v5Pulled.warnings.size
             for (v5Dev in v5Pulled.v5DeviceIds) {
                 if (v5Dev !in discoveredDeviceIds) discoveredDeviceIds.add(v5Dev)
             }
@@ -811,6 +852,9 @@ class WebdavSyncClient(
                 journal.applied[index]=true
             } else stillWaiting.addProperty(key,since)
         }
+        if (restoring) check(journals.all { it.applied.all { done -> done } }) {
+            "部分记录的所属笔记尚未出现，请先在电脑上完成同步"
+        }
         prefs.edit().putString(orphanKey,stillWaiting.toString()).apply()
         val nextApplied=JsonObject()
         for(journal in journals) {
@@ -880,7 +924,7 @@ class WebdavSyncClient(
     }
 
     /** Set-aside records and the devices whose journal could not be trusted, as of the latest sync. */
-    internal fun issues(settings: WebdavSettings) = WebdavSyncIssues(quarantine(settings).list(), lastBlocked)
+    internal fun issues(settings: WebdavSettings) = WebdavSyncIssues(quarantine(settings).list(), lastBlocked, v5WarningCount)
 
     /** Drop set-aside records the user chose not to keep. */
     fun dismissQuarantine(settings: WebdavSettings, keys: Collection<String>) = quarantine(settings).remove(keys)
@@ -1144,7 +1188,7 @@ class WebdavSyncClient(
 
     private suspend fun downloadAsset(client: WebdavClient, id: String, payload: JsonObject, hash: String, budget: RemoteTransferLimits.Budget,encrypted:Boolean=false) {
         val filename = payload.string("filename", "attachment").replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fff]"), "_")
-        val relative = "next/$id/$filename"
+        val relative = "$attachmentRoot/$id/$filename"
         val target = AttachmentStorageContract.file(context, relative)
         target.parentFile?.mkdirs()
         val temp = AttachmentStorageContract.temporaryFile(target, context)
@@ -1480,9 +1524,7 @@ class WebdavSyncClient(
             dao.apiOutbox(workspace, 200).filter { "${it.entityType}:${it.entityId}" !in conflictKeys },
         )
         if (outgoing.isEmpty() && retractionEntries.isEmpty()) return
-        if (settings.v5Mode != WebdavV5RolloutMode.OFF) {
-            WebdavV5Protocol.enforceWriteGate(client.asV5RemoteStore(), settings.v5Mode)
-        }
+        WebdavV5Protocol.enforceWriteGate(client.asV5RemoteStore(), settings.v5Mode)
         val deviceId = WebdavJournalProtocol.requireDeviceId(webdavDeviceId(prefs))
         val notebookPayloads=JsonParser.parseString(prefs.getString("webdavNotebookPayloads","{}")).asJsonObject
         val entries = mutableListOf<JsonObject>()
@@ -1613,9 +1655,7 @@ class WebdavSyncClient(
         minSeq: Long = 0L,
         v5Mode: WebdavV5RolloutMode = WebdavV5RolloutMode.OFF,
     ): Pair<Long, Int> {
-        if (v5Mode != WebdavV5RolloutMode.OFF) {
-            WebdavV5Protocol.enforceWriteGate(client.asV5RemoteStore(), v5Mode)
-        }
+        WebdavV5Protocol.enforceWriteGate(client.asV5RemoteStore(), v5Mode)
         val path = client.journalPath(deviceId)
         // A device is the sole writer of its journal. It may have exceeded the
         // 4 MB steady-state limit before this push gets a chance to compact it,

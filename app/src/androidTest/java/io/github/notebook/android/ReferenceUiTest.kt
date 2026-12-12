@@ -79,6 +79,47 @@ class ReferenceUiTest {
     }
 
     @Test
+    fun emptyHomeOffersDesktopRestoreWithoutGoingThroughGeneralSettings() {
+        rule.onNodeWithTag("restore-from-cloud").performClick()
+        rule.onNodeWithText("从电脑重新同步").assertIsDisplayed()
+        rule.onNodeWithText("扫码配置").assertIsDisplayed()
+        rule.onNodeWithText("连接配置").assertIsDisplayed()
+        rule.onNodeWithText("提醒权限").assertDoesNotExist()
+    }
+
+    @Test
+    fun homeSyncOpensOverviewWithoutConnecting() {
+        rule.onNodeWithTag("home-sync").performClick()
+        rule.onNodeWithText("从电脑重新同步").assertIsDisplayed()
+        rule.onNodeWithText("连接配置").assertIsDisplayed()
+    }
+
+    @Test
+    fun homeTodoOpensTaskEditor() {
+        rule.onNodeWithTag("quick-todo").performClick()
+        rule.onNodeWithTag("todo-item-field").assertIsDisplayed().performTextInput("归还图书")
+        rule.onNodeWithContentDescription("完成待办").assertIsDisplayed()
+    }
+
+    @Test
+    fun quickWriteOpensEditorAndRecentReturnsToTheNote() {
+        rule.onNodeWithTag("quick-write").assertIsDisplayed().performClick()
+        rule.onNodeWithTag("title-field").performTextInput("周末读书计划")
+        rule.onNodeWithTag("body-field").performTextInput("周六去图书馆，读完第三章，整理两条读书笔记。")
+        rule.onNodeWithTag("preview-mode").performClick()
+        rule.waitUntil(5000) { rule.onAllNodesWithContentDescription("笔记更多").fetchSemanticsNodes().isNotEmpty() }
+        rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        rule.waitUntil(5000) { rule.onAllNodesWithTag("resume-note").fetchSemanticsNodes().isNotEmpty() }
+        runBlocking {
+            val note = app.database.dao().allNotes().single { it.title == "周末读书计划" }
+            val section = requireNotNull(app.database.dao().getFolder(requireNotNull(note.folderId)))
+            org.junit.Assert.assertEquals("0b7d5e1a-4c2f-4e8a-9d3b-70656e64696e", section.notebookId)
+        }
+        rule.onNodeWithTag("resume-note").assertTextContains("周末读书计划").performClick()
+        rule.waitUntil(5000) { rule.onAllNodesWithContentDescription("笔记更多").fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test
     fun createColoredLibraryAddExistingAndDissolveRetainsBody() {
         runBlocking {
             app.repository.save(NoteEntity("library-ui-note", title = "待整理笔记", body = "保留正文"))

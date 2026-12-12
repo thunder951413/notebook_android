@@ -37,7 +37,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -133,6 +132,9 @@ internal fun ReferenceHome(
     error: String?,
     onOpen: (String) -> Unit,
     onCreate: () -> Unit,
+    onQuickWrite: () -> Unit,
+    onSyncOverview: () -> Unit,
+    onQuickTodo: () -> Unit,
     onSelect: (Destination, String?, String?) -> Unit,
     onNavigation: () -> Unit,
     onSettings: () -> Unit,
@@ -194,6 +196,13 @@ internal fun ReferenceHome(
     val context = LocalContext.current
     val preferences = remember(context) { context.getSharedPreferences("editor_preferences", 0) }
     val navigation = remember(context) { NoteNavigationHistory(context) }
+    var recentIds by remember(navigation) { mutableStateOf(navigation.recent()) }
+    DisposableEffect(navigation) {
+        val stop = navigation.observeRecent { recentIds = it }
+        onDispose { stop() }
+    }
+    // Only resolve IDs against the current, privacy-filtered library.
+    val recentNotes = remember(recentIds, hierarchyIndex) { recentIds.mapNotNull(hierarchyIndex.byId::get).take(8) }
     var pinnedIds by remember { mutableStateOf(navigation.pinned()) }
     LaunchedEffect(hierarchy) { if (!hierarchy) pinnedIds = navigation.pinned() }
     var compact by remember { mutableStateOf(preferences.getBoolean("homeCompact", false)) }
@@ -891,10 +900,9 @@ internal fun ReferenceHome(
                         ) {
                             if (globalHome && !search && !selecting) {
                                 item(key = "spotlight-header") {
-                                    HomeSpotlight(
-                                        notes.firstOrNull { it.important } ?: notes.firstOrNull(),
-                                        onCardBounds,
-                                        onOpen,
+                                    HomeShortcuts(
+                                        recentNotes.firstOrNull(), onCardBounds, onOpen, onQuickWrite,
+                                        onVoiceNote, onQuickTodo, onSyncOverview, onSync, repo, syncing, clock,
                                     )
                                     Row(
                                         Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -927,7 +935,7 @@ internal fun ReferenceHome(
                                 item(key = "search-start") {
                                     SearchStartPanel(
                                         recentSearches,
-                                        remember(all) { navigation.recent().mapNotNull { id -> hierarchyNotes.firstOrNull { it.id == id && it.deletedAt == null } }.take(8) },
+                                        recentNotes,
                                         onSearch = onQuery,
                                         onClearSearches = {
                                             repo.clearSearchHistory()
@@ -952,7 +960,7 @@ internal fun ReferenceHome(
                                             if (search || destination == Destination.Trash) null
                                             else onCreate,
                                         onRestore =
-                                            if (!search && globalHome && all.isEmpty() && !repo.hasRemoteConfiguration()) onSettings
+                                            if (!search && globalHome && all.isEmpty() && !repo.hasRemoteConfiguration() && !repo.isOfflineArchive()) onSyncOverview
                                             else null,
                                     )
                                 }
@@ -1219,7 +1227,7 @@ internal fun ReferenceHome(
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         CreateSourceCard(
                             if (isTodo) "新建待办" else "写笔记",
-                            "轻松记录，快捷编辑",
+                            if (folder != null) "存入「${folder.name}」" else if (isTodo) "添加到${destination.title}" else "保存到未分类",
                             Icons.Default.TextFields,
                             Modifier.weight(1f).testTag("create-text-note"),
                         ) {
@@ -1468,56 +1476,103 @@ internal fun ReferenceHome(
 }
 
 @Composable
-private fun HomeSpotlight(note: NoteSummary?, onBounds: (Rect) -> Unit, onOpen: (String) -> Unit) {
-    var bounds by remember { mutableStateOf<Rect?>(null) }
-    Column(
-        Modifier.fillMaxWidth()
-            .padding(start = 4.dp, end = 4.dp, bottom = 12.dp)
-            .onGloballyPositioned { bounds = it.boundsInRoot() }
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                Icons.Default.AutoAwesome,
-                null,
-                Modifier.size(22.dp),
-                tint = MaterialTheme.colorScheme.tertiary,
-            )
-            Text("灵光一刻", fontSize = 16.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+private fun HomeShortcuts(
+    note: NoteSummary?,
+    onBounds: (Rect) -> Unit,
+    onOpen: (String) -> Unit,
+    onWrite: () -> Unit,
+    onVoice: () -> Unit,
+    onTodo: () -> Unit,
+    onSettings: () -> Unit,
+    onSync: () -> Unit,
+    repo: SyncRepository,
+    syncing: Boolean,
+    clock: Long,
+) {
+    val lastSuccess by repo.lastSyncSuccess.collectAsState()
+    val restorePaused by repo.restorePaused.collectAsState()
+    val configured = repo.hasRemoteConfiguration()
+    var needsAttention by remember { mutableStateOf(false) }
+    var pending by remember { mutableIntStateOf(0) }
+    LaunchedEffect(configured, lastSuccess, syncing, clock, note?.updatedAt) {
+        if (configured && !syncing) {
+            try {
+                needsAttention = repo.syncBackend() == io.github.notebook.android.sync.SyncBackend.WEBDAV &&
+                    !repo.syncIssues().isEmpty
+                pending = repo.pendingUploadCount()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                needsAttention = true
+            }
         }
-        Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                cardPreview(note?.preview.orEmpty()).take(80).ifBlank { "记录当下，随时回来继续" },
-                Modifier.weight(1f),
-                fontSize = 24.sp,
-                lineHeight = 32.sp,
-                fontFamily = FontFamily.Serif,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (note != null)
-                IconButton(
-                    {
-                        bounds?.let(onBounds)
-                        onOpen(note.id)
-                    },
-                    Modifier.testTag("open-spotlight"),
-                ) {
-                    Icon(Icons.Default.ArrowForward, "打开摘录笔记")
+    }
+    val syncLabel = when {
+        syncing -> "正在同步"
+        repo.isOfflineArchive() -> "原手机库 · 切回"
+        restorePaused -> "同步已暂停 · 继续"
+        !configured -> "仅本机 · 设置同步"
+        needsAttention -> "同步有异常 · 查看"
+        pending > 0 -> "${pending} 条待上传"
+        lastSuccess != null -> "上次同步 " + android.text.format.DateUtils.getRelativeTimeSpanString(
+            lastSuccess!!, clock, android.text.format.DateUtils.MINUTE_IN_MILLIS)
+        else -> "立即同步"
+    }
+    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("快速记录", Modifier.weight(1f).padding(start = 4.dp), style = MaterialTheme.typography.titleMedium)
+            TextButton(
+                onClick = if (configured && !needsAttention) onSync else onSettings,
+                enabled = !syncing,
+                modifier = Modifier.testTag("home-sync"),
+            ) {
+                Icon(if (configured && needsAttention) Icons.Default.SyncProblem else Icons.Default.CloudQueue,
+                    null, Modifier.size(16.dp))
+                Text(syncLabel, Modifier.padding(start = 5.dp), fontSize = 12.sp)
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onWrite, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("quick-write"),
+                contentPadding = PaddingValues(4.dp), shape = RoundedCornerShape(16.dp)) {
+                Icon(Icons.Default.Edit, null, Modifier.size(18.dp))
+                Text("随手记", Modifier.padding(start = 5.dp))
+            }
+            FilledTonalButton(onClick = onVoice, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("quick-voice"),
+                contentPadding = PaddingValues(4.dp), shape = RoundedCornerShape(16.dp)) {
+                Icon(Icons.Default.GraphicEq, null, Modifier.size(18.dp))
+                Text("语音", Modifier.padding(start = 5.dp))
+            }
+            FilledTonalButton(onClick = onTodo, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("quick-todo"),
+                contentPadding = PaddingValues(4.dp), shape = RoundedCornerShape(16.dp)) {
+                Icon(Icons.Default.AddTask, null, Modifier.size(18.dp))
+                Text("待办", Modifier.padding(start = 5.dp))
+            }
+        }
+        if (note != null) {
+            val bounds = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
+            Surface(
+                onClick = {
+                    bounds[0]?.takeIf { it.isAttached }?.boundsInRoot()?.let(onBounds)
+                    onOpen(note.id)
+                },
+                modifier = Modifier.padding(top = 12.dp).fillMaxWidth().testTag("resume-note")
+                    .onGloballyPositioned { bounds[0] = it },
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+            ) {
+                Row(Modifier.padding(16.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("继续阅读 · " + note.folderName.ifBlank { "未分类" },
+                            color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(note.title.ifBlank { "无标题笔记" }, Modifier.padding(top = 4.dp),
+                            fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Icon(Icons.Default.ArrowForward, null, tint = MaterialTheme.colorScheme.primary)
                 }
+            }
         }
-        Text(
-            if (note == null) "想法、片段和日常，都可以从这里开始" else "摘自「${note.title.ifBlank { "无标题" }}」",
-            Modifier.padding(top = 6.dp),
-            fontSize = 13.sp,
-            lineHeight = 18.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 

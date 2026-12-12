@@ -4,6 +4,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -33,17 +34,27 @@ private data class SyncFeedback(val text: String, val error: Boolean = false)
 internal fun SettingsFlow(
     repo: SyncRepository,
     startWithSync: Boolean,
+    startAtOverview: Boolean,
     onBack: () -> Unit,
     manage: @Composable (String, () -> Unit) -> Unit,
 ) {
     var page by rememberSaveable {
-        mutableStateOf(if (startWithSync) SyncSettingsPage.Overview else null)
+        mutableStateOf(if (startAtOverview) SyncSettingsPage.Overview else null)
     }
     var autoSyncPending by rememberSaveable { mutableStateOf(startWithSync) }
     val homeScroll = rememberScrollState()
     val overviewScroll = rememberScrollState()
     val detailScroll = key(page) { rememberScrollState() }
     val scope = rememberCoroutineScope()
+    val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    val libraries = (appContext as NotebookApp).libraries
+    var restoreOnly by rememberSaveable { mutableStateOf(false) }
+    val restorePaused by repo.restorePaused.collectAsState()
+    var pausing by remember { mutableStateOf(false) }
+    var switchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var switching by remember { mutableStateOf(false) }
+    var switchingMessage by remember { mutableStateOf("") }
+    var showArchives by remember { mutableStateOf(false) }
     val lastSuccess by repo.lastSyncSuccess.collectAsState()
     var configured by remember { mutableStateOf(repo.hasRemoteConfiguration()) }
     var backend by remember { mutableStateOf(repo.syncBackend()) }
@@ -58,7 +69,50 @@ internal fun SettingsFlow(
     var newKey by remember { mutableStateOf<HostKeyConfirmationRequiredException?>(null) }
     var changedKey by remember { mutableStateOf<HostKeyChangedException?>(null) }
     var repairing by remember { mutableStateOf(false) }
-    val busy = syncing || testing || checkingV5Status || repairing
+    val busy = syncing || testing || checkingV5Status || repairing || switching || pausing
+    fun switchLibrary(action: suspend () -> Unit) {
+        if (busy) return
+        switching = true
+        switchingMessage = "正在保存本机草稿…"
+        switchJob = scope.launch {
+            try {
+                action()
+                android.widget.Toast.makeText(appContext,
+                    "已切换笔记库", android.widget.Toast.LENGTH_LONG).show()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                syncFeedback = SyncFeedback("未切换笔记库。${error.localizedMessage ?: "请检查网络后重试"}", error = true)
+                pageFeedback = null
+            } finally {
+                switching = false
+            }
+        }
+    }
+    if (switching) AlertDialog(
+        onDismissRequest = {},
+        title = { Text("正在切换笔记库") },
+        text = { Column { LinearProgressIndicator(Modifier.fillMaxWidth()); Text(switchingMessage, Modifier.padding(top = 12.dp)) } },
+        confirmButton = { TextButton(onClick = {
+            switchingMessage = "正在取消，等待本次读取结束…"
+            switchJob?.cancel()
+        }) { Text("取消") } },
+    )
+    if (showArchives) AlertDialog(
+        onDismissRequest = { showArchives = false },
+        title = { Text("原手机库 · 仅本机") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("旧库暂停同步，可找回手机独有的内容。切换不会删除当前笔记。")
+                libraries.archives().forEach { id ->
+                    TextButton(onClick = { showArchives = false; switchLibrary { libraries.select(id) } }) {
+                        Text(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(libraries.savedAt(id))))
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton({ showArchives = false }) { Text("取消") } },
+    )
 
     fun refreshConfiguration() {
         backend = repo.syncBackend()
@@ -71,7 +125,7 @@ internal fun SettingsFlow(
     }
 
     fun backFromOverview() {
-        if (startWithSync) onBack() else open(null)
+        if (startAtOverview) onBack() else open(null)
     }
 
     suspend fun syncNow(prefix: String? = null) {
@@ -109,30 +163,97 @@ internal fun SettingsFlow(
         }
     }
 
+    // Keep scanned credentials in memory only, and show the destination before
+    // changing settings or starting any network activity.
+    var scanned by remember { mutableStateOf<ParsedQrConfig?>(null) }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val forRestore = restoreOnly
+        restoreOnly = false
         val payload = result.contents ?: return@rememberLauncherForActivityResult
-        runCatching {
-            when (val parsed = parseNotebookQrConfig(payload)) {
-                is ParsedQrConfig.Webdav -> {
-                    repo.saveWebdavSettings(parsed.settings)
-                    webdav = repo.webdavSettings()
-                    if (page == SyncSettingsPage.Migration) open(SyncSettingsPage.Connection)
-                    "已导入坚果云配置"
-                }
-                is ParsedQrConfig.Ssh -> {
-                    repo.saveSettings(parsed.settings)
-                    ssh = repo.settings()
-                    if (page == SyncSettingsPage.Connection) open(SyncSettingsPage.Migration)
-                    "已导入 SSH 配置"
+        runCatching { parseNotebookQrConfig(payload) }
+            .onSuccess {
+                if (forRestore && it !is ParsedQrConfig.Restore) {
+                    syncFeedback = SyncFeedback("请扫描电脑端的「手机重同步码」。普通配置码会合并内容，未执行同步。", true)
+                } else scanned = it
+            }
+            .onFailure { syncFeedback = SyncFeedback("无法读取或二维码已过期，请在电脑上重新生成", error = true) }
+    }
+    scanned?.let { parsed ->
+        if (parsed is ParsedQrConfig.Restore) {
+            var pending by remember(parsed) { mutableStateOf<Int?>(null) }
+            LaunchedEffect(parsed) {
+                try {
+                    if (repo.hasRemoteConfiguration()) repo.pauseForRestore(true)
+                    pending = repo.pendingUploadCount()
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    scanned = null
+                    syncFeedback = SyncFeedback("无法核对手机库，未切换。请检查存储空间后再试。", true)
                 }
             }
-        }.onSuccess { prefix ->
-            refreshConfiguration()
-            scope.launch { syncNow(prefix) }
-        }.onFailure { syncFeedback = SyncFeedback(it.message ?: "无法读取配置二维码", error = true) }
+            val target = android.net.Uri.parse(parsed.settings.baseUrl).host.orEmpty()
+            AlertDialog(
+                onDismissRequest = { scanned = null },
+                title = { Text("以电脑为准重新同步？") },
+                text = { Text(buildString {
+                    append("$target · ${parsed.settings.remotePath}\n")
+                    append("电脑有 ${parsed.expected.pages} 篇笔记、${parsed.expected.tasks} 项待办、${parsed.expected.assets} 个附件。\n\n")
+                    if ((pending ?: 0) > 0) append("手机还有 $pending 条待上传更改，将留在原库。\n")
+                    append("只下载到新库，核对一致后才切换。原库保留在本机并暂停同步，可从同步设置找回。新库之后正常双向同步。")
+                }) },
+                confirmButton = { Button(enabled = pending != null && !busy, onClick = {
+                    scanned = null
+                    switchLibrary { libraries.restore(parsed) { switchingMessage = it } }
+                }) { Text("下载并核对") } },
+                dismissButton = { TextButton({ scanned = null }) { Text("取消") } },
+            )
+            return@let
+        }
+        val summary = when (parsed) {
+            is ParsedQrConfig.Restore -> return@let
+            is ParsedQrConfig.Webdav -> with(parsed.settings) {
+                val host = android.net.Uri.parse(baseUrl).host ?: "未知服务器"
+                val mode = when (v5Mode) {
+                    WebdavV5RolloutMode.OFF -> "稳定版 v4.1"
+                    WebdavV5RolloutMode.READ_ONLY -> "v5 只读校验，仍写入 v4"
+                    WebdavV5RolloutMode.DUAL_WRITE -> "实验性 v5 双写，仅用于独立测试目录"
+                }
+                "$host · $remotePath\n$mode\n将保存应用密码" +
+                    (if (syncPassword.isNotBlank()) "和隐私同步密码" else "，未包含隐私同步密码") + "。"
+            }
+            is ParsedQrConfig.Ssh -> "旧版 SSH · ${parsed.settings.host}\n将保存旧仓库连接凭据。"
+        }
+        AlertDialog(
+            onDismissRequest = { scanned = null },
+            title = { Text("使用扫码配置并同步？") },
+            text = { Text("$summary\n\n请确认目录正确。继续会替换当前连接配置，并立即同步本机与云端的更改。") },
+            dismissButton = { TextButton({ scanned = null }) { Text("取消") } },
+            confirmButton = { Button(enabled = !busy, onClick = {
+                scanned = null
+                runCatching {
+                    when (parsed) {
+                        is ParsedQrConfig.Restore -> error("请使用重同步入口")
+                        is ParsedQrConfig.Webdav -> {
+                            repo.saveWebdavSettings(parsed.settings)
+                            webdav = repo.webdavSettings()
+                            if (page == SyncSettingsPage.Migration) open(SyncSettingsPage.Connection)
+                        }
+                        is ParsedQrConfig.Ssh -> {
+                            repo.saveSettings(parsed.settings)
+                            ssh = repo.settings()
+                            if (page == SyncSettingsPage.Connection) open(SyncSettingsPage.Migration)
+                        }
+                    }
+                    refreshConfiguration()
+                }.onSuccess { scope.launch { syncNow("已导入配置") } }
+                 .onFailure { syncFeedback = SyncFeedback("同步配置保存失败，请重试", error = true) }
+            }) { Text("保存并同步") } },
+        )
     }
 
     fun scan() {
+        restoreOnly = false
         pageFeedback = null
         scanner.launch(
             ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -178,11 +299,58 @@ internal fun SettingsFlow(
         ) { changedKey = null; trustHost(key.actual) }
     }
 
+    fun startRestore() {
+        if (!busy) {
+            pausing = true
+            scope.launch {
+                try {
+                    if (repo.hasRemoteConfiguration()) repo.pauseForRestore(true)
+                    syncFeedback = null
+                    restoreOnly = true
+                    scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                        .setPrompt("扫描电脑「同步与连接 → 生成手机重同步码」").setBeepEnabled(false).setOrientationLocked(false))
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    restoreOnly = false
+                    syncFeedback = SyncFeedback("无法开始重同步，请检查相机及存储空间", true)
+                } finally { pausing = false }
+            }
+        }
+    }
+
     val overviewCard: @Composable () -> Unit = {
-        SyncOverviewCard(
+        if (repo.isOfflineArchive()) {
+            Column(Modifier.padding(16.dp)) {
+                Text("原手机库 · 已暂停同步")
+                syncFeedback?.let { SyncFeedbackCard(it) }
+                Button({ switchLibrary { libraries.select(libraries.primary) } }, enabled = !busy) { Text("返回当前笔记库") }
+            }
+        } else if (restorePaused) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("本机同步已暂停", style = MaterialTheme.typography.titleMedium)
+                Text("继续从电脑重新同步，或恢复原连接。恢复原连接会上传本机更改。")
+                syncFeedback?.let { SyncFeedbackCard(it) }
+                TextButton(enabled = !busy, onClick = {
+                    pausing = true
+                    scope.launch {
+                        try {
+                            repo.pauseForRestore(false)
+                            refreshConfiguration()
+                            syncFeedback = null
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            syncFeedback = SyncFeedback("无法恢复同步，请检查存储空间", true)
+                        } finally { pausing = false }
+                    }
+                }) { Text("恢复原连接并允许上传") }
+            }
+        } else SyncOverviewCard(
             configured, backend, lastSuccess, syncFeedback, syncing, busy,
             onSync = { scope.launch { syncNow() } },
             onScan = ::scan,
+            onRestore = ::startRestore,
         )
     }
     val current = page
@@ -192,8 +360,15 @@ internal fun SettingsFlow(
         )
         SyncSettingsPage.Overview -> SettingsScreen(current.title, ::backFromOverview, overviewScroll) {
             Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) { overviewCard() }
-            if (configured && backend == SyncBackend.WEBDAV) SyncOverviewCounts(repo, busy, lastSuccess)
-            SettingsSection("配置与维护") {
+            if (!restorePaused && configured && backend == SyncBackend.WEBDAV) SyncOverviewCounts(repo, busy, lastSuccess)
+            if ((configured || restorePaused) && !repo.isOfflineArchive()) SettingsSection("从电脑恢复") {
+                SettingsLink("从电脑重新同步", Icons.Default.QrCodeScanner, "先暂停本机同步，扫码下载并核对。原手机库保留", enabled = !busy, onClick = ::startRestore)
+                if (libraries.archives().isNotEmpty()) {
+                    SettingsDivider()
+                    SettingsLink("查看原手机库", Icons.Default.History, "找回未上传的本机笔记") { showArchives = true }
+                }
+            }
+            if (!repo.isOfflineArchive() && !restorePaused) SettingsSection("配置与维护") {
                 SettingsLink("连接配置", Icons.Default.SettingsEthernet, "坚果云 WebDAV、扫码与隐私同步密钥") {
                     open(SyncSettingsPage.Connection)
                 }
@@ -221,7 +396,10 @@ internal fun SettingsFlow(
                         val modeChanged = updated.v5Mode != webdav.v5Mode
                         webdav = updated
                         if (modeChanged && updated.baseUrl.isNotBlank() && updated.username.isNotBlank() && updated.appPassword.isNotBlank() && updated.remotePath.isNotBlank()) {
-                            runCatching { repo.saveWebdavSettings(updated) }
+                            runCatching { repo.saveWebdavSettings(updated) }.onFailure {
+                                webdav = repo.webdavSettings()
+                                pageFeedback = SyncFeedback("无法保存同步模式，请重试", error = true)
+                            }
                         }
                     },
                     busy = busy,
@@ -352,9 +530,10 @@ private fun SyncOverviewCard(
     busy: Boolean,
     onSync: () -> Unit,
     onScan: () -> Unit,
+    onRestore: () -> Unit,
 ) {
     val title = when {
-        !configured -> "尚未配置同步"
+        !configured -> "连接电脑上的笔记"
         backend == SyncBackend.SSH -> "SSH/SFTP 迁移"
         backend == SyncBackend.API -> "旧版 HTTP API"
         else -> "坚果云 WebDAV"
@@ -368,7 +547,7 @@ private fun SyncOverviewCard(
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    if (configured) lastSyncLabel(lastSuccess) else "扫描电脑端二维码，连接坚果云 WebDAV",
+                    if (configured) lastSyncLabel(lastSuccess) else "使用手机重同步码下载并核对，原手机库保留",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -376,13 +555,19 @@ private fun SyncOverviewCard(
         }
         if (feedback != null) SyncFeedbackCard(feedback, syncing)
         Button(
-            onClick = if (configured) onSync else onScan,
+            onClick = if (configured) onSync else onRestore,
             modifier = Modifier.fillMaxWidth(),
             enabled = !busy,
         ) {
             Icon(if (configured) Icons.Default.Sync else Icons.Default.QrCodeScanner, null, Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text(if (configured) "立即同步" else "扫码配置")
+            Text(if (configured) "立即同步" else "从电脑重新同步")
+        }
+        if (!configured) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("需要合并两端内容？", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = onScan, enabled = !busy) { Text("扫码配置") }
+            }
         }
     }
 }
@@ -477,9 +662,20 @@ private fun WebdavConnection(
     SettingsSection("实验特性：WebDAV v5 分段因果同步（阶段 C）") {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                "默认保持 v4.1 稳定日志；开启阶段 C 可在不破坏现有 v4 仓库的前提下与电脑端双向只读校验或双写不可变 v5 分段与 gzip 快照。",
+                "日常使用请选择 v4.1。只读模式仍会写入 v4。双写仅用于独立测试目录，请保留原始备份。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            var confirmDualWrite by remember { mutableStateOf(false) }
+            if (confirmDualWrite) AlertDialog(
+                onDismissRequest = { confirmDualWrite = false },
+                title = { Text("开启实验性双写？") },
+                text = { Text("确认「${settings.remotePath}」是独立测试目录，并已另存备份。") },
+                confirmButton = { TextButton({
+                    confirmDualWrite = false
+                    update(settings.copy(v5Mode = WebdavV5RolloutMode.DUAL_WRITE))
+                }, enabled = !busy) { Text("开启双写") } },
+                dismissButton = { TextButton({ confirmDualWrite = false }) { Text("取消") } },
             )
             val modeOptions = listOf(
                 WebdavV5RolloutMode.OFF to "稳定默认（仅 v4.1）",
@@ -496,7 +692,10 @@ private fun WebdavConnection(
                     ) { Text(label) }
                 } else {
                     OutlinedButton(
-                        onClick = { update(settings.copy(v5Mode = mode)) },
+                        onClick = {
+                            if (mode == WebdavV5RolloutMode.DUAL_WRITE) confirmDualWrite = true
+                            else update(settings.copy(v5Mode = mode))
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         enabled = !busy,
                     ) { Text(label) }
@@ -685,6 +884,10 @@ private fun SyncHealthCard(
         SettingsSection("需要处理的同步问题") {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val ownDevice = repo.ownDeviceId()
+                if (found.v5Warnings > 0) Text(
+                    "v5 校验有 ${found.v5Warnings} 条提示。请保留 v4 日志，检查网络后重新同步，确认另一端的内容完整。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 found.blocked.forEach { record ->
                     val device = if (record.deviceId == ownDevice) "本机" else "设备 ${record.deviceId.take(8)}"
                     val reason = when (record.code) {

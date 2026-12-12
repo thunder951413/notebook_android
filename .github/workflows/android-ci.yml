@@ -7,13 +7,14 @@ on:
     tags-ignore:
       - 'android-v*'
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-ci-${{ github.ref }}
+  group: android-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -33,3 +34,17 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - name: Unit tests, lint and build
         run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: >-
+            ./gradlew connectedDebugAndroidTest
+            -Pandroid.testInstrumentationRunnerArguments.class=io.github.notebook.android.ReferenceUiTest#quickWriteOpensEditorAndRecentReturnsToTheNote,io.github.notebook.android.ReferenceUiTest#homeTodoOpensTaskEditor,io.github.notebook.android.ReferenceUiTest#homeSyncOpensOverviewWithoutConnecting

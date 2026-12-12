@@ -1,16 +1,15 @@
 package io.github.notebook.android
 import android.app.Application
 import android.util.Log
-import io.github.notebook.android.data.NotebookDatabase
 import io.github.notebook.android.diagnostics.DiagnosticEvent
 import io.github.notebook.android.diagnostics.DiagnosticLevel
 import io.github.notebook.android.diagnostics.DiagnosticLogger
-import io.github.notebook.android.sync.SyncRepository
 import io.github.notebook.android.sync.SyncWorker
 
 class NotebookApp:Application(){
-    val database by lazy { NotebookDatabase.create(this) }
-    val repository by lazy { SyncRepository(this,database.dao()) }
+    internal val libraries by lazy { LibraryStore(this) }
+    val database get() = libraries.current.value.database
+    val repository get() = libraries.current.value.repository
     override fun onCreate(){
         super.onCreate()
         DiagnosticLogger.initialize(this)

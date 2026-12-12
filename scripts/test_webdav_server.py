@@ -149,7 +149,7 @@ def make_handler(files, dirs, authorized, state_lock, requests, faults):
         def do_PROPFIND(self):
             if not self._authorized():
                 return
-            path = self._path()
+            path = self._path().rstrip("/")
             if self._record_or_fail("PROPFIND", path):
                 return
             depth = self.headers.get("Depth", "1")
@@ -162,6 +162,8 @@ def make_handler(files, dirs, authorized, state_lock, requests, faults):
                     children.append(path)
             else:
                 for item in dirs | files.keys():
+                    if path and not item.startswith(path + "/"):
+                        continue
                     rest = item.removeprefix(path + "/")
                     if item != path and rest and "/" not in rest:
                         children.append(item if item in files else item + "/")
