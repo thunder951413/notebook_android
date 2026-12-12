@@ -22,6 +22,10 @@ jobs:
   release:
     needs: verify
     runs-on: ubuntu-latest
+    env:
+      # Limit concurrent compiler jobs on hosted runners. The old release
+      # compiled three variants simultaneously and exhausted the Kotlin heap.
+      GRADLE_OPTS: -Dorg.gradle.workers.max=2 -Dorg.gradle.jvmargs=-Xmx4g
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +72,7 @@ jobs:
           # previous run-number scheme (10000 + run).
           export VERSION_CODE=$((1000000 + BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3]))
           echo "versionCode $VERSION_CODE (run $VERSION_CODE_BASE)"
-          ./gradlew test lintRelease assembleRelease -PgithubRepository="$GITHUB_REPOSITORY"
+          ./gradlew -Pkotlin.compiler.execution.strategy=in-process testReleaseUnitTest lintRelease assembleRelease -PgithubRepository="$GITHUB_REPOSITORY"
           cp app/build/outputs/apk/release/app-release.apk notebook-android.apk
           "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose --print-certs notebook-android.apk
           sha256sum notebook-android.apk > notebook-android.apk.sha256

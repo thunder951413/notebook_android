@@ -20,6 +20,10 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    env:
+      # Limit concurrent compiler jobs on hosted runners. The old release
+      # compiled three variants simultaneously and exhausted the Kotlin heap.
+      GRADLE_OPTS: -Dorg.gradle.workers.max=2 -Dorg.gradle.jvmargs=-Xmx4g
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -33,7 +37,7 @@ jobs:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
           log-accepted-android-sdk-licenses: false
       - name: Unit tests, lint and build
-        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
+        run: ./gradlew -Pkotlin.compiler.execution.strategy=in-process testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
@@ -46,5 +50,5 @@ jobs:
           profile: pixel_6
           disable-animations: true
           script: >-
-            ./gradlew connectedDebugAndroidTest
+            ./gradlew -Pkotlin.compiler.execution.strategy=in-process connectedDebugAndroidTest
             -Pandroid.testInstrumentationRunnerArguments.class=io.github.notebook.android.ReferenceUiTest#quickWriteOpensEditorAndRecentReturnsToTheNote,io.github.notebook.android.ReferenceUiTest#homeTodoOpensTaskEditor,io.github.notebook.android.ReferenceUiTest#homeSyncOpensOverviewWithoutConnecting

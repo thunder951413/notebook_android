@@ -30,8 +30,8 @@ class MainActivityTest {
         app.repository.saveWebdavSettings(WebdavSettings("https://example.invalid/dav/","","","notebook_test"))
     }
 
-    private fun createNote(){rule.onNodeWithTag("new-item").performClick();rule.onNodeWithTag("create-text-note").performClick()}
-    private fun openNavigation(){if(rule.onAllNodesWithContentDescription("导航").fetchSemanticsNodes().isEmpty())rule.onNodeWithContentDescription("更多").performClick();rule.onNodeWithContentDescription("导航").performClick()}
+    private fun createNote(){rule.onNodeWithTag("new-item").performClick()}
+    private fun openNavigation(){if(rule.onAllNodesWithTag("open-drawer").fetchSemanticsNodes().isNotEmpty())rule.onNodeWithTag("open-drawer").performClick() else {if(rule.onAllNodesWithContentDescription("导航").fetchSemanticsNodes().isEmpty())rule.onNodeWithContentDescription("更多").performClick();rule.onNodeWithContentDescription("导航").performClick()}}
     @Test fun createEditAndSaveNote(){
         createNote()
         rule.onNodeWithTag("title-field").performTextInput("设备测试笔记")
@@ -141,10 +141,11 @@ class MainActivityTest {
     @Test fun settingsGroupsPreferencesAndReturnsFromManagement() {
         rule.onNodeWithContentDescription("更多").performClick()
         rule.onNodeWithTag("open-settings").performClick()
-        for (group in listOf("同步与数据", "使用偏好", "内容与提醒", "AI 与朗读", "关于与诊断")) {
+        for (group in listOf("同步与数据安全", "使用偏好", "内容与提醒", "AI 与朗读", "关于与诊断")) {
             rule.onNodeWithText(group).performScrollTo().assertIsDisplayed()
         }
 
+        rule.onNodeWithText("本地备份与数据安全").performScrollTo().assertIsDisplayed()
         rule.onNodeWithText("标签管理").performScrollTo().performClick()
         rule.onNodeWithText("管理标签").assertIsDisplayed()
         rule.onNodeWithContentDescription("返回").performClick()
@@ -159,7 +160,7 @@ class MainActivityTest {
         rule.onNodeWithContentDescription("返回").performClick()
 
         rule.onNodeWithText("关于 Notebook").performScrollTo().performClick()
-        rule.onNodeWithText("导出并分享诊断日志").assertIsDisplayed()
+        rule.onNodeWithText("导出并分享诊断日志").performScrollTo().assertIsDisplayed()
     }
 
     @Test fun folderBelowSelectedFolderRemainsClickable(){
